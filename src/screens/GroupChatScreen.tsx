@@ -17,11 +17,12 @@ import {
   BackHandler,
   Share,
   Linking,
-  KeyboardAvoidingView as RNKeyboardAvoidingView,
+  ActivityIndicator,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import Modal from '../components/AppModal';
+import ModalCloseButton from '../components/ModalCloseButton';
 import ZoomableView from '../components/ZoomableView';
 import MessagesLoading from '../components/MessagesLoading';
 import { LinkedText, LinkPreviewCard } from '../components/LinkedText';
@@ -42,16 +43,12 @@ import NotificationService from '../services/NotificationService';
 import OutboxService from '../services/OutboxService';
 import { ensureCameraPermission, alertPickerError } from '../utils/cameraPermission';
 import { MAX_ATTACHMENT_BYTES, ALLOWED_FILE_EXTENSIONS } from '../services/MessageService';
-
-const REACTIONS = [
-  { key: 'love',    emoji: '❤️' },
-  { key: 'like',    emoji: '👍' },
-  { key: 'wow',     emoji: '😮' },
-  { key: 'haha',    emoji: '😂' },
-  { key: 'dislike', emoji: '👎' },
-  { key: 'angry',   emoji: '😡' },
-];
-const REACTION_EMOJI: Record<string, string> = Object.fromEntries(REACTIONS.map(r => [r.key, r.emoji]));
+import MessageContextMenu from '../components/MessageContextMenu';
+import {messageContent} from '../services/MessageActionsService';
+import QuickReactionService from '../services/QuickReactionService';
+import MessageFocusService from '../services/MessageFocusService';
+import { REACTIONS, REACTION_EMOJI, DEFAULT_QUICK_REACTION } from '../utils/reactions';
+import { GROUP_MESSAGES_PAGE_SIZE } from '../utils/messagePaging';
 
 const SwipeableMessage: React.FC<{ onSwipeRight: () => void; children: React.ReactNode }> = ({ onSwipeRight, children }) => {
   const translateX = useRef(new Animated.Value(0)).current;
@@ -110,8 +107,6 @@ const GroupChatScreen: React.FC = () => {
   const [myUserId, setMyUserId] = useState('me');
   const [myName, setMyName] = useState('Moi');
   const [showMembers, setShowMembers] = useState(false);
-  const [showRenameModal, setShowRenameModal] = useState(false);
-  const [renameValue, setRenameValue] = useState('');
   const [replyingTo, setReplyingTo] = useState<GroupMessage | null>(null);
   const [reactionPickerMsg, setReactionPickerMsg] = useState<GroupMessage | null>(null);
   const [reactionPickerPos, setReactionPickerPos] = useState(300);
@@ -126,9 +121,22 @@ const GroupChatScreen: React.FC = () => {
   const recordingRef = useRef(false);
   const sendRecordingRef = useRef<() => void>(() => {});
   const flatListRef = useRef<FlatList>(null);
-  const initialScrolled = useRef(false);
   // Double-tap detection
   const lastTapRef = useRef<{ id: string; time: number } | null>(null);
+  const quickReactionRef = useRef(DEFAULT_QUICK_REACTION);
+  // Valeurs courantes lisibles depuis les boucles asynchrones (chargement de pages, saut vers un message)
+  const messagesRef = useRef<GroupMessage[]>([]);
+  const allMessagesRef = useRef<GroupMessage[]>([]);
+  const hasMoreRef = useRef(false);
+  const loadingMoreRef = useRef(false);
+  const startReachedRef = useRef(false);
+  const scrollRetryRef = useRef(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  messagesRef.current = messages;
+  allMessagesRef.current = allMessages;
+  hasMoreRef.current = hasMore;
 
   // Defer scrollToEnd until keyboard animation completes to avoid jank
   const kbAnimatingRef = useRef(false);
@@ -137,7 +145,7 @@ const GroupChatScreen: React.FC = () => {
     if (kbAnimatingRef.current) {
       pendingScrollRef.current = true;
     } else {
-      flatListRef.current?.scrollToEnd({ animated });
+      flatListRef.current?.scrollToOffset({ offset: 0, animated });
     }
   }, []);
 
@@ -148,7 +156,6 @@ const GroupChatScreen: React.FC = () => {
   }, [navigation]));
 
   useFocusEffect(useCallback(() => {
-    initialScrolled.current = false;
     // Groupe ouvert : pas de notification pour ses nouveaux messages, et on retire celle déjà affichée
     AppStateService.setCurrentOpenChat(`group:${groupId}`);
     NotificationService.clearGroupNotifications(groupId);
@@ -161,14 +168,6 @@ const GroupChatScreen: React.FC = () => {
         if (cached) {
           setGroup(cached);
           setMessages(cached.messages ?? []);
-          // Scroller directement après le chargement du cache
-          // (useEffect[messages.length] ne se redéclenche pas si la longueur est inchangée)
-          if ((cached.messages?.length ?? 0) > 0) {
-            setTimeout(() => {
-              flatListRef.current?.scrollToEnd({ animated: false });
-              initialScrolled.current = true;
-            }, 200);
-          }
         }
       } catch {}
     });
@@ -224,22 +223,12 @@ const GroupChatScreen: React.FC = () => {
       kbAnimatingRef.current = false;
       pendingScrollRef.current = false;
       // Toujours scroller en bas quand le clavier est ouvert
-      flatListRef.current?.scrollToEnd({ animated: false });
+      flatListRef.current?.scrollToOffset({ offset: 0, animated: false });
     });
     const willHide = KeyboardEvents.addListener('keyboardWillHide', () => { kbAnimatingRef.current = true; });
     const didHide  = KeyboardEvents.addListener('keyboardDidHide',  () => { kbAnimatingRef.current = false; });
     return () => { willShow.remove(); didShow.remove(); willHide.remove(); didHide.remove(); };
   }, []);
-
-  useEffect(() => {
-    if (messages.length > 0 && !initialScrolled.current) {
-      const t = setTimeout(() => {
-        flatListRef.current?.scrollToEnd({ animated: false });
-        initialScrolled.current = true;
-      }, 200);
-      return () => clearTimeout(t);
-    }
-  }, [messages.length]);
 
   const loadCurrentUser = async () => {
     try {
@@ -259,6 +248,7 @@ const GroupChatScreen: React.FC = () => {
     if (g?.messagesLoaded) {
       setServerLoaded(true);
       setLoadFailed(false);
+      if (!startReachedRef.current) setHasMore(g.messages.length >= GROUP_MESSAGES_PAGE_SIZE);
     } else {
       setLoadFailed(true);
     }
@@ -644,35 +634,70 @@ const GroupChatScreen: React.FC = () => {
     const last = lastTapRef.current;
     if (last && last.id === item.id && now - last.time < 300) {
       lastTapRef.current = null;
-      handleReact(item, 'like');
+      handleReact(item, quickReactionRef.current);
     } else {
       lastTapRef.current = { id: item.id, time: now };
     }
   };
 
-  const handleRename = async () => {
-    if (!renameValue.trim()) return;
-    await GroupChatService.update(groupId, { name: renameValue.trim() });
-    setGroup(prev => prev ? { ...prev, name: renameValue.trim() } : prev);
-    setShowRenameModal(false);
+  // Charge la page précédente ; retourne les messages ajoutés, ou null si rien n'a pu être chargé
+  const loadOlderMessages = async (): Promise<GroupMessage[] | null> => {
+    const oldest = messagesRef.current.find(m => !m.id.startsWith('tmp-'));
+    if (loadingMoreRef.current || !hasMoreRef.current || !oldest) return null;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    try {
+      const older = await GroupChatService.getMessagesPage(groupId, oldest.createdAt, oldest.id);
+      messagesRef.current = [...older, ...messagesRef.current];
+      setMessages(prev => {
+        const known = new Set(prev.map(m => m.id));
+        return [...older.filter(m => !known.has(m.id)), ...prev];
+      });
+      const more = older.length >= GROUP_MESSAGES_PAGE_SIZE;
+      startReachedRef.current = !more;
+      hasMoreRef.current = more;
+      setHasMore(more);
+      return older;
+    } catch {
+      return null;
+    } finally {
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+    }
   };
 
-  const handleDeleteGroup = () => {
-    Alert.alert('Supprimer le groupe', `Supprimer "${group?.name}" ?`, [
-      { text: 'Annuler', style: 'cancel' },
-      {
-        text: 'Supprimer', style: 'destructive', onPress: async () => {
-          await GroupChatService.delete(groupId);
-          navigation.goBack();
-        },
-      },
-    ]);
+  // Fait défiler jusqu'au message (chargé s'il est plus ancien que ce qui est affiché) et le met brièvement en évidence
+  const scrollToMessage = async (messageId: string, highlight = false) => {
+    if (!messagesRef.current.some(m => m.id === messageId)) {
+      let pages = 0;
+      while (hasMoreRef.current && pages++ < 100) {
+        const older = await loadOlderMessages();
+        if (!older || older.some(m => m.id === messageId)) break;
+      }
+    }
+    // Laisse la liste afficher les messages ajoutés avant de défiler
+    setTimeout(() => {
+      const index = [...allMessagesRef.current].reverse().findIndex(m => m.id === messageId);
+      if (index === -1) {
+        if (highlight) Alert.alert('Message introuvable', "Ce message n'a pas pu être retrouvé dans la conversation.");
+        return;
+      }
+      scrollRetryRef.current = 0;
+      flatListRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.5 });
+      if (highlight) {
+        setHighlightedId(messageId);
+        setTimeout(() => setHighlightedId(current => (current === messageId ? null : current)), 2000);
+      }
+    }, 150);
   };
 
-  const scrollToMessage = (messageId: string) => {
-    const index = allMessages.findIndex(m => m.id === messageId);
-    if (index !== -1) flatListRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.5 });
-  };
+  useFocusEffect(useCallback(() => {
+    // La réaction rapide a pu être modifiée dans les options ; une recherche a pu demander un message précis
+    QuickReactionService.get({ scope: 'group', targetId: groupId }).then(value => { quickReactionRef.current = value; });
+    const request = MessageFocusService.consume('group', groupId);
+    if (request) scrollToMessage(request.messageId, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groupId]));
 
   const formatTime = (iso: string) => {
     const d = new Date(iso); const now = new Date();
@@ -713,12 +738,13 @@ const GroupChatScreen: React.FC = () => {
 
   const renderMessage = ({ item, index }: { item: GroupMessage; index: number }) => {
     const isMe = item.senderId === myUserId;
-    const showSender = !isMe && (index === 0 || allMessages[index - 1].senderId !== item.senderId);
+    const chronologicalIndex = allMessages.length - 1 - index;
+    const showSender = !isMe && (chronologicalIndex === 0 || allMessages[chronologicalIndex - 1].senderId !== item.senderId);
     const imageUri = getImageUri(item);
     const agg = aggregateReactions(item.reactions ?? []);
 
     return (
-      <View style={[S.msgRow, isMe ? S.msgRowMe : S.msgRowOther]}>
+      <View style={[S.msgRow, isMe ? S.msgRowMe : S.msgRowOther, highlightedId === item.id && { backgroundColor: theme.primary + '22', borderRadius: 12 }]}>
         {!isMe && showSender && (
           <View style={[S.msgAvatar, { backgroundColor: getColor(item.senderId) }]}>
             <Text style={S.msgAvatarText}>
@@ -842,12 +868,8 @@ const GroupChatScreen: React.FC = () => {
             <Text style={S.headerSub} numberOfLines={1}>{group ? GroupChatService.getMembersLabel(group) : ''}</Text>
           </View>
         </TouchableOpacity>
-        <TouchableOpacity style={S.menuBtn} onPress={() => Alert.alert(group?.name ?? '', undefined, [
-          { text: 'Renommer', onPress: () => { setRenameValue(group?.name ?? ''); setShowRenameModal(true); } },
-          { text: 'Membres', onPress: () => setShowMembers(true) },
-          { text: 'Supprimer le groupe', style: 'destructive', onPress: handleDeleteGroup },
-          { text: 'Annuler', style: 'cancel' },
-        ])}>
+        <TouchableOpacity accessibilityLabel="Options de la conversation" style={S.menuBtn}
+          onPress={() => navigation.navigate('ConversationOptions', {scope: 'group', targetId: groupId, title: group?.name || 'Groupe'})}>
           <MaterialIcons name="more-vert" size={24} color="#FFF" />
         </TouchableOpacity>
       </View>
@@ -860,14 +882,29 @@ const GroupChatScreen: React.FC = () => {
 
         <FlatList
           ref={flatListRef}
+          keyboardShouldPersistTaps="handled"
           style={{ flex: 1 }}
-          data={allMessages}
+          inverted
+          data={[...allMessages].reverse()}
+          maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
           keyExtractor={item => item.id}
           renderItem={renderMessage}
           contentContainerStyle={[S.messageList, allMessages.length === 0 && S.emptyList]}
-          onScrollToIndexFailed={info =>
-            flatListRef.current?.scrollToOffset({ offset: info.averageItemLength * info.index, animated: true })
-          }
+          extraData={highlightedId}
+          onScrollToIndexFailed={info => {
+            flatListRef.current?.scrollToOffset({ offset: info.averageItemLength * info.index, animated: true });
+            // L'élément visé n'était pas encore affiché : nouvelle tentative une fois la zone rendue
+            if (scrollRetryRef.current++ < 3) {
+              setTimeout(() => flatListRef.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0.5 }), 350);
+            }
+          }}
+          ListFooterComponent={hasMore ? (
+            <TouchableOpacity style={S.loadMoreBtn} onPress={loadOlderMessages} disabled={loadingMore} activeOpacity={0.7}>
+              {loadingMore
+                ? <ActivityIndicator size="small" color={theme.primary} />
+                : <Text style={[S.loadMoreText, { color: theme.primary }]}>Charger les messages antérieurs</Text>}
+            </TouchableOpacity>
+          ) : null}
           ListEmptyComponent={
             serverLoaded ? (
               <View style={S.emptyContainer}>
@@ -959,14 +996,12 @@ const GroupChatScreen: React.FC = () => {
       </KeyboardAvoidingView>
 
       {/* Members modal */}
-      <Modal visible={showMembers} animationType="slide" transparent onRequestClose={() => setShowMembers(false)}>
+      <Modal visible={showMembers} animationType="slide" onRequestClose={() => setShowMembers(false)}>
         <View style={S.modalOverlay}>
           <View style={S.modalContent}>
             <View style={S.modalHeader}>
               <Text style={S.modalTitle}>Membres ({group?.members?.length ?? 0})</Text>
-              <TouchableOpacity onPress={() => setShowMembers(false)}>
-                <MaterialIcons name="close" size={22} color={Neutral[500]} />
-              </TouchableOpacity>
+              <ModalCloseButton accessibilityLabel="Fermer la liste des membres" onPress={() => setShowMembers(false)} />
             </View>
             <ScrollView>
               {(group?.members ?? []).map((member, idx) => (
@@ -982,85 +1017,35 @@ const GroupChatScreen: React.FC = () => {
         </View>
       </Modal>
 
-      {/* Rename modal */}
-      <Modal visible={showRenameModal} animationType="slide" transparent onRequestClose={() => setShowRenameModal(false)}>
-        <RNKeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          style={S.modalOverlay}
-        >
-          <View style={[S.modalContent, { paddingHorizontal: 20 }]}>
-            <Text style={S.modalTitle}>Renommer le groupe</Text>
-            <TextInput
-              style={S.renameInput}
-              value={renameValue}
-              onChangeText={setRenameValue}
-              autoFocus
-              maxLength={60}
-            />
-            <View style={S.modalButtons}>
-              <TouchableOpacity style={S.cancelBtn} onPress={() => setShowRenameModal(false)}>
-                <Text style={S.cancelBtnText}>Annuler</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={S.confirmBtn} onPress={handleRename}>
-                <Text style={S.confirmBtnText}>Renommer</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </RNKeyboardAvoidingView>
-      </Modal>
-
       {/* Lightbox */}
-      <Modal visible={lightboxUri !== null} transparent animationType="fade" onRequestClose={() => setLightboxUri(null)}>
+      <Modal visible={lightboxUri !== null} animationType="fade" backdropColor="rgba(0,0,0,0.92)" onRequestClose={() => setLightboxUri(null)}>
         <View style={S.lightboxOverlay}>
           {lightboxUri && (
             <ZoomableView onSingleTap={() => setLightboxUri(null)}>
               <Image source={{ uri: lightboxUri }} style={S.lightboxImage} resizeMode="contain" />
             </ZoomableView>
           )}
-          <TouchableOpacity style={S.lightboxClose} onPress={() => setLightboxUri(null)}>
-            <MaterialIcons name="close" size={22} color="#FFF" />
-          </TouchableOpacity>
+          <ModalCloseButton style={S.lightboxClose} accessibilityLabel="Fermer l'image" onPress={() => setLightboxUri(null)} />
         </View>
       </Modal>
 
-      {/* Reaction picker */}
-      <Modal visible={reactionPickerMsg !== null} transparent animationType="fade" onRequestClose={() => setReactionPickerMsg(null)}>
-        <TouchableOpacity style={S.reactionOverlay} activeOpacity={1} onPress={() => setReactionPickerMsg(null)}>
-          <TouchableOpacity
-            activeOpacity={1}
-            onPress={() => {}}
-            style={[S.reactionPicker, { top: Math.max(60, reactionPickerPos - 70) }]}>
-            {REACTIONS.map(r => {
+      <MessageContextMenu content={reactionPickerMsg ? messageContent(reactionPickerMsg) : null}
+        position={reactionPickerPos} onClose={() => setReactionPickerMsg(null)}
+        onReply={() => setReplyingTo(reactionPickerMsg)}
+        onDelete={reactionPickerMsg?.senderId === myUserId
+          ? () => reactionPickerMsg && handleDeleteMessage(reactionPickerMsg) : undefined}
+        reactions={REACTIONS.map(r => {
               const mine = reactionPickerMsg?.reactions?.find(x => x.userId === myUserId)?.emoji === r.key;
               return (
                 <TouchableOpacity
                   key={r.key}
                   style={[S.reactionPickerBtn, mine && S.reactionPickerBtnActive]}
                   onPress={() => reactionPickerMsg && handleReact(reactionPickerMsg, r.key)}>
-                  <Text style={[S.reactionPickerEmoji, mine && { transform: [{ scale: 1.2 }] }]}>{r.emoji}</Text>
+                  <Text numberOfLines={1} adjustsFontSizeToFit
+                    style={[S.reactionPickerEmoji, mine && { transform: [{ scale: 1.2 }] }]}>{r.emoji}</Text>
                 </TouchableOpacity>
               );
-            })}
-            {/* Reply shortcut */}
-            <TouchableOpacity style={S.reactionPickerBtn} onPress={() => {
-              if (reactionPickerMsg) setReplyingTo(reactionPickerMsg);
-              setReactionPickerMsg(null);
-            }}>
-              <MaterialIcons name="reply" size={26} color="#555" />
-            </TouchableOpacity>
-            {/* Delete (own messages only) */}
-            {reactionPickerMsg?.senderId === myUserId && (
-              <TouchableOpacity style={S.reactionPickerBtn} onPress={() => {
-                const msg = reactionPickerMsg!;
-                setReactionPickerMsg(null);
-                handleDeleteMessage(msg);
-              }}>
-                <MaterialIcons name="delete-outline" size={26} color="#e53935" />
-              </TouchableOpacity>
-            )}
-          </TouchableOpacity>
-        </TouchableOpacity>
-      </Modal>
+            })} />
     </View>
   );
 };
@@ -1099,6 +1084,20 @@ const styles = (theme: any) => StyleSheet.create({
   emptyContainer: { alignItems: 'center', paddingVertical: 48 },
   emptyText: { color: Neutral[500], fontSize: 16, fontWeight: '600', marginTop: 12 },
   emptySub: { color: Neutral[400], fontSize: 13, marginTop: 4 },
+  loadMoreBtn: {
+    alignSelf: 'center',
+    paddingVertical: 8,
+    paddingHorizontal: 20,
+    marginVertical: 8,
+    borderRadius: 20,
+    backgroundColor: '#FFF',
+    elevation: 2,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.1,
+    shadowRadius: 3,
+  },
+  loadMoreText: { fontSize: 13, fontWeight: '600' },
   msgRow: { flexDirection: 'row', marginVertical: 3, alignItems: 'flex-end' },
   msgRowMe: { justifyContent: 'flex-end' },
   msgRowOther: { justifyContent: 'flex-start' },
@@ -1194,7 +1193,7 @@ const styles = (theme: any) => StyleSheet.create({
   replyPreviewBar: { width: 3, height: 36, borderRadius: 2 },
   replyPreviewAuthor: { fontSize: 12, fontWeight: '700', marginBottom: 1 },
   replyPreviewText: { fontSize: 12, color: Neutral[600] },
-  modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.4)', justifyContent: 'flex-end' },
+  modalOverlay: { flex: 1, justifyContent: 'flex-end' },
   modalContent: {
     backgroundColor: '#FFF', borderTopLeftRadius: 16, borderTopRightRadius: 16,
     paddingBottom: 30, maxHeight: '70%',
@@ -1229,33 +1228,12 @@ const styles = (theme: any) => StyleSheet.create({
   },
   confirmBtnText: { color: '#FFF', fontWeight: '600' },
   lightboxOverlay: {
-    flex: 1, backgroundColor: 'rgba(0,0,0,0.92)',
+    flex: 1,
     justifyContent: 'center', alignItems: 'center',
   },
   lightboxImage: { width: '95%', height: '80%' },
-  lightboxClose: {
-    position: 'absolute', top: 48, right: 20,
-    backgroundColor: 'rgba(0,0,0,0.5)', borderRadius: 20, padding: 8,
-  },
-  reactionOverlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.35)' },
-  reactionPicker: {
-    position: 'absolute',
-    left: 16,
-    right: 16,
-    flexDirection: 'row',
-    justifyContent: 'center',
-    backgroundColor: '#FFF',
-    borderRadius: 40,
-    paddingHorizontal: 10,
-    paddingVertical: 10,
-    elevation: 12,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-    gap: 4,
-  },
-  reactionPickerBtn: { width: 44, height: 44, borderRadius: 22, justifyContent: 'center', alignItems: 'center' },
+  lightboxClose: { position: 'absolute', top: 48, right: 16 },
+  reactionPickerBtn: { flex: 1, minWidth: 0, height: 44, borderRadius: 22, justifyContent: 'center', alignItems: 'center' },
   reactionPickerBtnActive: { backgroundColor: Neutral[100] },
   reactionPickerEmoji: { fontSize: 26 },
 });

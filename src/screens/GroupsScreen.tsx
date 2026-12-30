@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import {Picker} from '@react-native-picker/picker';
 import Modal from '../components/AppModal';
+import ModalCloseButton from '../components/ModalCloseButton';
 import {useTheme} from '../context/ThemeContext';
 import ScreenHeader from '../components/ScreenHeader';
 import LoadingView from '../components/LoadingView';
@@ -147,12 +148,13 @@ const GroupsScreen: React.FC<GroupsScreenProps> = ({navigation}) => {
       />
 
       <Modal
-        animationType="slide"
+        animationType="fade"
         transparent={true}
         visible={modalVisible}
         onRequestClose={() => setModalVisible(false)}>
         <View style={styles(theme).modalContainer}>
           <View style={styles(theme).modalContent}>
+            <ModalCloseButton corner accessibilityLabel="Fermer" onPress={() => setModalVisible(false)} />
             <Text style={styles(theme).modalTitle}>Nouveau groupe</Text>
 
             <Text style={styles(theme).label}>Nom du groupe *</Text>
@@ -306,7 +308,6 @@ const styles = (theme: any) => StyleSheet.create({
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
   },
   modalContent: {
     backgroundColor: '#fff',
@@ -320,6 +321,7 @@ const styles = (theme: any) => StyleSheet.create({
     fontWeight: 'bold',
     color: '#333',
     marginBottom: 20,
+    paddingHorizontal: 28,
     textAlign: 'center',
   },
   label: {

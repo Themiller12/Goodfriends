@@ -15,6 +15,7 @@ import {useTheme} from '../context/ThemeContext';
 import ScreenHeader from '../components/ScreenHeader';
 import {Neutral, Spacing, Radius, Shadow, Typography} from '../theme/designSystem';
 import FriendRequestService, {GoodFriendsUser} from '../services/FriendRequestService';
+import {useLinkContactChooser} from '../hooks/useLinkContactChooser';
 
 interface SearchUsersScreenProps {
   navigation: any;
@@ -27,6 +28,7 @@ const SearchUsersScreen: React.FC<SearchUsersScreenProps> = ({navigation}) => {
   const [users, setUsers] = useState<GoodFriendsUser[]>([]);
   const [loading, setLoading] = useState(false);
   const [searched, setSearched] = useState(false);
+  const linkChooser = useLinkContactChooser();
 
   const handleSearch = async () => {
     if (searchQuery.trim().length < 3) {
@@ -46,7 +48,8 @@ const SearchUsersScreen: React.FC<SearchUsersScreenProps> = ({navigation}) => {
     }
   };
 
-  const handleSendRequest = async (userId: string, userName: string) => {
+  const handleSendRequest = async (user: GoodFriendsUser) => {
+    const userName = `${user.firstName} ${user.lastName}`;
     Alert.alert(
       'Envoyer une demande',
       `Voulez-vous envoyer une demande d'ami à ${userName} ?`,
@@ -56,7 +59,13 @@ const SearchUsersScreen: React.FC<SearchUsersScreenProps> = ({navigation}) => {
           text: 'Envoyer',
           onPress: async () => {
             try {
-              await FriendRequestService.sendFriendRequest(userId);
+              // Un contact déjà créé correspond-il à cette personne ? Il sera relié à l'acceptation (pas de doublon)
+              const choice = await linkChooser.choose(
+                {firstName: user.firstName, lastName: user.lastName, email: user.email, phone: user.phone},
+                userName,
+              );
+              if (!choice) return;
+              await FriendRequestService.sendFriendRequest(user.id, choice.linkContactId);
               Alert.alert('Succès', 'Demande envoyée avec succès');
               // Rafraîchir la recherche pour mettre à jour le statut
               handleSearch();
@@ -86,7 +95,7 @@ const SearchUsersScreen: React.FC<SearchUsersScreenProps> = ({navigation}) => {
       return (
         <TouchableOpacity
           style={S.addButton}
-          onPress={() => handleSendRequest(user.id, `${user.firstName} ${user.lastName}`)}>
+          onPress={() => handleSendRequest(user)}>
           <Text style={S.addButtonText}>+ Ajouter</Text>
         </TouchableOpacity>
       );
@@ -183,6 +192,8 @@ const SearchUsersScreen: React.FC<SearchUsersScreenProps> = ({navigation}) => {
           </Text>
         </View>
       )}
+
+      {linkChooser.element}
     </View>
   );
 };

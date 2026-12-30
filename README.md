@@ -139,3 +139,25 @@ Si l'application ne se lance pas:
 ---
 
 Bonne utilisation de Goodfriends! 🎉
+
+## Informations de naissance et import téléphone
+
+Les formulaires de création et modification d'un contact et de ses enfants proposent deux choix : « Date complète » ou « Année / Âge ». Modifier l'année ou l'âge calcule automatiquement l'autre valeur. L'année ou l'âge calculé sans jour/mois est indiqué comme approximatif. L'année est conservée séparément : aucune date fictive n'est créée, et les contacts et enfants sans date complète n'ont pas de rappels ou événements calendrier. Les contacts concernés sont exclus de la liste des anniversaires. Le formulaire de modification d'un enfant apparaît directement dans sa carte ; annuler conserve ses informations précédentes.
+
+Sur la fiche du contact, appuyer sur un enfant ouvre une modale de consultation avec sa naissance, son sexe, ses notes et les cadeaux offerts. Les informations absentes sont indiquées explicitement.
+
+L'import du téléphone affiche un chargement dès l'ouverture de la modale, charge le répertoire sans les photos et utilise une liste virtualisée. La recherche accepte les noms sans accents, les numéros et les emails.
+
+Déployer `api/contacts.php`, `api/relationships.php` et `api/birth_information.php`, puis appliquer `api/sql/2026-11-29_contact_birth_year.sql` et `api/sql/2026-11-29_child_birth_year.sql` sur les bases existantes pour conserver les nouvelles informations.
+
+## Conversations
+
+- La liste des conversations est conservée localement par compte et rafraîchie en arrière-plan.
+- Les conversations s'ouvrent sur le dernier message, sans ouvrir le clavier.
+- Le bouton `⋮` ouvre les options : recherche dans tout l'historique déchiffré sur l'appareil, galerie des photos, fichiers et messages vocaux, notifications désactivées pendant 1 h, 6 h, 24 h ou jusqu'à réactivation.
+- Les options de groupe permettent le renommage et l'affichage des membres. Le créateur peut ajouter/retirer des amis et supprimer le groupe. Un membre ajouté n'a pas les clés des anciens messages chiffrés.
+- Les options de conversation s'ouvrent sur les neuf médias les plus récents, avec la recherche juste à côté. Un bouton « Tout afficher » donne accès à la galerie complète ; « Afficher moins » rétablit l'aperçu. La recherche reste complète, sans limite de neuf messages. Les notifications et la gestion du groupe sont regroupées dans des cartes sous les résultats.
+- Les messages restent interactifs lorsque le clavier est ouvert ; l'ouverture des réactions le ferme sans effacer le brouillon. Les réactions et le bouton « … » restent sur une seule ligne, en privé comme en groupe. Ce bouton ouvre une modale séparée pour répondre, partager, copier le texte, enregistrer une photo ou supprimer son propre message de groupe.
+- Le réseau et les fiches contact réutilisent les squelettes pulsants et les points animés des conversations, sans masquer le réseau déjà disponible en cache.
+
+Après mise à jour, recompiler l'application native (`npm run android` ; sous macOS, installer les pods avant `npm run ios`). Déployer les fichiers PHP modifiés et le nouvel endpoint `api/conversation_settings.php`, puis appliquer `api/sql/2026-11-29_conversation_settings.sql` pour les bases existantes. La mise en sourdine nécessite une connexion pour être confirmée par le serveur et s'applique aussi aux notifications reçues lorsque l'application est fermée.

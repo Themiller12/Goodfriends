@@ -3,7 +3,7 @@
  * Inspiré du design Stitch "Profil d'un Proche"
  * Bouton édition → ContactDetailScreen
  */
-import React, {useState, useEffect, useMemo} from 'react';
+import React, {useState, useEffect, useMemo, useRef} from 'react';
 import {
   View,
   Text,
@@ -15,18 +15,29 @@ import {
   Platform,
   StatusBar,
   Alert,
-  TextInput,
   KeyboardAvoidingView,
+  Keyboard,
+  Pressable,
 } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
-import {Contact, FamilyMemberInfo, NoteEntry, RelationType} from '../types';
+import {Contact, FamilyMemberInfo, RelationType} from '../types';
 import StorageService from '../services/StorageService';
 import CacheService from '../services/CacheService';
 import FriendRequestService from '../services/FriendRequestService';
-import LoadingView from '../components/LoadingView';
+import RecontactSettingsService from '../services/RecontactSettingsService';
+import ContactNotesSection from '../components/ContactNotesSection';
+import ContactGiftsSection from '../components/ContactGiftsSection';
+import ContactRhythmCard from '../components/ContactRhythmCard';
+import {DEFAULT_RECONTACT_SETTINGS, RecontactSettings} from '../utils/recontact';
+import MessagesLoading from '../components/MessagesLoading';
+import Modal from '../components/AppModal';
+import ModalCloseButton from '../components/ModalCloseButton';
+import {takeSavedContact} from '../utils/savedContact';
 import {useTheme} from '../context/ThemeContext';
 import {Spacing, Radius, Shadow, Typography} from '../theme/designSystem';
+import {getContactAge, getContactAgeLabel} from '../utils/birthInformation';
+import {parseBirthDate} from '../utils/birthday';
 
 interface Props {
   navigation: any;
@@ -164,18 +175,24 @@ const Chip: React.FC<{label: string; color?: string}> = ({label, color = '#e8e0d
 // ─── Composant principal ──────────────────────────────────────────────────────
 const ContactProfileScreen: React.FC<Props> = ({navigation, route}) => {
   const {theme} = useTheme();
+  const insets = useSafeAreaInsets();
   const s = useMemo(() => createStyles(theme), [theme]);
   const {contactId} = route.params;
 
   const [contact, setContact] = useState<Contact | null>(null);
   const [allContacts, setAllContacts] = useState<Contact[]>([]);
   const [loading, setLoading] = useState(true);
-  // Notes multiples
-  const [noteEntries, setNoteEntries] = useState<NoteEntry[]>([]);
-  const [addingNote, setAddingNote] = useState(false);
-  const [newNoteText, setNewNoteText] = useState('');
-  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
-  const [editingNoteText, setEditingNoteText] = useState('');
+  const [selectedChildId, setSelectedChildId] = useState<string | null>(null);
+  const activeChild = contact?.children?.find(child => child.id === selectedChildId);
+  // Le contenu reste affiché pendant l'animation de fermeture de la modale.
+  const lastChild = useRef(activeChild);
+  if (activeChild) lastChild.current = activeChild;
+  const selectedChild = activeChild ?? lastChild.current;
+  const selectedChildBirth = parseBirthDate(selectedChild?.dateOfBirth);
+  useEffect(() => {setSelectedChildId(null);}, [contactId]);
+  // Réglage général des rappels (le rythme propre au contact se règle depuis cette fiche)
+  const [recontactSettings, setRecontactSettings] = useState<RecontactSettings>(DEFAULT_RECONTACT_SETTINGS);
+  const [savingRhythm, setSavingRhythm] = useState(false);
   const [hasGoodFriendsAccount, setHasGoodFriendsAccount] = useState(false);
   const [goodFriendsUserId, setGoodFriendsUserId] = useState<string | null>(null);
   const [friendRequestStatus, setFriendRequestStatus] = useState<'none' | 'pending' | 'accepted' | 'sending'>('none');
@@ -183,29 +200,14 @@ const ContactProfileScreen: React.FC<Props> = ({navigation, route}) => {
   useEffect(() => {
     const load = async () => {
       try {
+        const saved = takeSavedContact(contactId);
+        if (saved) setContact(saved);
         await CacheService.invalidateCache('contacts');
         const all = await StorageService.getContacts();
         setAllContacts(all);
         const found = all.find(c => String(c.id) === String(contactId));
         setContact(found || null);
-        // Charger les notes multiples depuis AsyncStorage
-        const key = `@note_entries_${contactId}`;
-        const raw = await AsyncStorage.getItem(key);
-        if (raw) {
-          setNoteEntries(JSON.parse(raw));
-        } else if (found?.notes) {
-          // Migration depuis l'ancien champ notes unique
-          const migrated: NoteEntry[] = [{
-            id: `note_${Date.now()}`,
-            text: found.notes,
-            createdAt: new Date(found.createdAt).toISOString(),
-            updatedAt: new Date(found.createdAt).toISOString(),
-          }];
-          setNoteEntries(migrated);
-          await AsyncStorage.setItem(key, JSON.stringify(migrated));
-        } else {
-          setNoteEntries([]);
-        }
+        RecontactSettingsService.get().then(setRecontactSettings);
         if (!found?.goodfriendsUserId && (found?.email || found?.phone)) {
           checkGoodFriendsAccount(found.email, found.phone);
         }
@@ -258,7 +260,7 @@ const ContactProfileScreen: React.FC<Props> = ({navigation, route}) => {
     if (!goodFriendsUserId || friendRequestStatus !== 'none') return;
     setFriendRequestStatus('sending');
     try {
-      await FriendRequestService.sendFriendRequest(goodFriendsUserId);
+      await FriendRequestService.sendFriendRequest(goodFriendsUserId, contact?.id);
       setFriendRequestStatus('pending');
       Alert.alert('Succès', "Demande d'ami envoyée !");
     } catch (error: any) {
@@ -274,55 +276,23 @@ const ContactProfileScreen: React.FC<Props> = ({navigation, route}) => {
     }
   };
 
-  // ── Gestion des notes multiples ──────────────────────────────────────────
-  const saveNoteEntriesToStorage = async (entries: NoteEntry[]) => {
-    await AsyncStorage.setItem(`@note_entries_${contactId}`, JSON.stringify(entries));
+  // ── Rythme de contact ────────────────────────────────────────────────────
+  const handleChangeRhythm = async (days: number | null) => {
+    if (!contact || savingRhythm) return;
+    const previous = contact;
+    setContact({...contact, contactFrequencyDays: days});
+    setSavingRhythm(true);
+    try {
+      await StorageService.updateContact({...contact, contactFrequencyDays: days});
+    } catch (error: any) {
+      setContact(previous);
+      Alert.alert('Erreur', error?.response?.data?.message || error?.message || 'Impossible de modifier le rythme de contact');
+    } finally {
+      setSavingRhythm(false);
+    }
   };
 
-  const handleAddNote = async () => {
-    if (!newNoteText.trim()) return;
-    const entry: NoteEntry = {
-      id: `note_${Date.now()}`,
-      text: newNoteText.trim(),
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    const updated = [entry, ...noteEntries];
-    setNoteEntries(updated);
-    await saveNoteEntriesToStorage(updated);
-    setNewNoteText('');
-    setAddingNote(false);
-  };
-
-  const handleSaveEditNote = async () => {
-    if (!editingNoteId || !editingNoteText.trim()) return;
-    const updated = noteEntries.map(n =>
-      n.id === editingNoteId
-        ? {...n, text: editingNoteText.trim(), updatedAt: new Date().toISOString()}
-        : n
-    );
-    setNoteEntries(updated);
-    await saveNoteEntriesToStorage(updated);
-    setEditingNoteId(null);
-    setEditingNoteText('');
-  };
-
-  const handleDeleteNote = (id: string) => {
-    Alert.alert('Supprimer la note', 'Cette note sera supprimée définitivement.', [
-      {text: 'Annuler', style: 'cancel'},
-      {
-        text: 'Supprimer',
-        style: 'destructive',
-        onPress: async () => {
-          const updated = noteEntries.filter(n => n.id !== id);
-          setNoteEntries(updated);
-          await saveNoteEntriesToStorage(updated);
-        },
-      },
-    ]);
-  };
-
-  const age = useMemo(() => (contact ? getAge(contact.dateOfBirth) : null), [contact]);
+  const age = useMemo(() => (contact ? getContactAge(contact) : null), [contact]);
   const daysUntilBirthday = useMemo(
     () => (contact ? getDaysUntilBirthday(contact.dateOfBirth) : null),
     [contact],
@@ -347,22 +317,15 @@ const ContactProfileScreen: React.FC<Props> = ({navigation, route}) => {
     if (!contact) return '';
     try {
       let s = '';
-      const ageVal = contact.age || (contact.dateOfBirth ? (() => {
-        const today = new Date();
-        const dob = new Date(contact.dateOfBirth as unknown as string);
-        let y = today.getFullYear() - dob.getFullYear();
-        const mo = today.getMonth() - dob.getMonth();
-        if (mo < 0 || (mo === 0 && today.getDate() < dob.getDate())) y--;
-        return y >= 0 ? y : null;
-      })() : null);
-      if (ageVal) s += `${ageVal} ans`;
+      const ageLabel = getContactAgeLabel(contact);
+      if (ageLabel) s += ageLabel;
 
       const childrenList = Array.isArray(contact.children) ? contact.children : [];
       if (childrenList.length > 0) {
         const childLabel = `${childrenList.length} enfant${childrenList.length > 1 ? 's' : ''}`;
         s += s ? `, ${childLabel}` : childLabel.charAt(0).toUpperCase() + childLabel.slice(1);
         const childNames = childrenList.map(c => {
-          const a = calcChildAge(c.dateOfBirth ? new Date(c.dateOfBirth) : undefined);
+          const a = c.dateOfBirth ? calcChildAge(c.dateOfBirth) : getContactAgeLabel(c);
           return a ? `${c.firstName} (${a})` : c.firstName;
         }).join(', ');
         s += ` : ${childNames}`;
@@ -381,7 +344,7 @@ const ContactProfileScreen: React.FC<Props> = ({navigation, route}) => {
           s += ` (et ${childContacts.length} autre${childContacts.length > 1 ? 's' : ''})`;
         }
         s += ` : ${childContacts.map(c => {
-          const a = c.age ? `${c.age} ans` : calcChildAge(c.dateOfBirth ? new Date(c.dateOfBirth as unknown as string) : undefined);
+          const a = c.dateOfBirth ? calcChildAge(new Date(c.dateOfBirth)) : getContactAgeLabel(c);
           return a ? `${c.firstName} (${a})` : c.firstName;
         }).join(', ')}`;
       }
@@ -412,17 +375,9 @@ const ContactProfileScreen: React.FC<Props> = ({navigation, route}) => {
 
   if (loading) {
     return (
-      <View style={[s.root, {alignItems: 'center', justifyContent: 'center'}]}>
-        <Text style={{color: '#65655c'}}>Chargement…</Text>
-      </View>
-    );
-  }
-
-  if (loading && !contact) {
-    return (
       <View style={s.root}>
         <StatusBar barStyle="dark-content" backgroundColor="transparent" translucent />
-        <LoadingView label="Chargement du contact…" />
+        <MessagesLoading variant="profile" label="Chargement du contact…" />
       </View>
     );
   }
@@ -592,9 +547,15 @@ const ContactProfileScreen: React.FC<Props> = ({navigation, route}) => {
             <View style={s.infoRow}>
               <MaterialIcons name="cake" size={16} color="#818177" />
               <Text style={s.infoText}>
-                {age} ans
+                {getContactAgeLabel(contact)}
                 {getZodiacSign(contact.dateOfBirth) ? `  ${getZodiacSign(contact.dateOfBirth)}` : ''}
               </Text>
+            </View>
+          )}
+          {!contact.dateOfBirth && contact.birthYear != null && (
+            <View style={s.infoRow}>
+              <MaterialIcons name="event" size={16} color={theme.primary} />
+              <Text style={s.infoText}>Naissance : {contact.birthYear}{contact.birthYearEstimated ? ' (année estimée)' : ''} — date exacte inconnue</Text>
             </View>
           )}
           {contact.gender && (
@@ -662,16 +623,23 @@ const ContactProfileScreen: React.FC<Props> = ({navigation, route}) => {
         {(relatedContacts.length > 0 || (contact.children?.length ?? 0) > 0 || (contact.familyMembers?.length ?? 0) > 0) && (
           <View style={s.card}>
             <Text style={s.cardTitle}>Famille & Relations</Text>
-            {contact.children?.map((child, i) => (
-              <View key={i} style={s.familyRow}>
+            {contact.children?.map(child => (
+              <TouchableOpacity key={child.id} style={s.familyRow}
+                accessibilityRole="button" accessibilityLabel={`Afficher les informations de ${child.firstName}`}
+                accessibilityHint="Affiche le sexe, les notes et les cadeaux offerts"
+                onPress={() => {Keyboard.dismiss(); setSelectedChildId(child.id);}}>
                 <View style={s.familyAvatar}>
                   <Text style={{fontSize: 16, color: theme.primary}}>👶</Text>
                 </View>
-                <View>
+                <View style={{flex: 1}}>
                   <Text style={s.familyName}>{child.firstName}</Text>
-                  <Text style={s.familyRole}>Enfant</Text>
+                  <Text style={s.familyRole}>Enfant{getContactAgeLabel(child) ? ` · ${getContactAgeLabel(child)}` : ''}</Text>
+                  {!child.dateOfBirth && child.birthYear != null && <Text style={s.familyRole}>
+                    Naissance{child.birthYearEstimated ? ' estimée' : ''} : {child.birthYear} · Sans rappel d'anniversaire
+                  </Text>}
                 </View>
-              </View>
+                <MaterialIcons name="chevron-right" size={20} color={theme.primary} />
+              </TouchableOpacity>
             ))}
             {contact.familyMembers?.map((fm: FamilyMemberInfo, i: number) => {
               const fmAge = getAge(fm.dateOfBirth);
@@ -727,109 +695,61 @@ const ContactProfileScreen: React.FC<Props> = ({navigation, route}) => {
           </View>
         )}
 
-        {/* ── Notes & Souvenirs ── */}
-        <View style={s.card}>
-          <View style={s.cardHeaderRow}>
-            <Text style={[s.cardTitle, {marginBottom: 0}]}>Notes & Souvenirs</Text>
-            <TouchableOpacity
-              style={s.editNoteBtn}
-              onPress={() => { setAddingNote(true); setNewNoteText(''); }}
-              hitSlop={{top: 8, right: 8, bottom: 8, left: 8}}>
-              <MaterialIcons name="add" size={18} color={theme.primary} />
-            </TouchableOpacity>
-          </View>
-
-          {/* Formulaire nouvelle note */}
-          {addingNote && (
-            <View style={s.noteForm}>
-              <TextInput
-                style={s.notesInput}
-                value={newNoteText}
-                onChangeText={setNewNoteText}
-                multiline
-                placeholder="Écrivez une note ou un souvenir…"
-                placeholderTextColor="#aaa"
-                textAlignVertical="top"
-                autoFocus
-              />
-              <View style={s.notesActions}>
-                <TouchableOpacity
-                  style={[s.saveNotesBtn, {backgroundColor: '#e8e0d4'}]}
-                  onPress={() => setAddingNote(false)}>
-                  <Text style={[s.saveNotesBtnText, {color: '#65655c'}]}>Annuler</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[s.saveNotesBtn, {backgroundColor: theme.primary}]}
-                  onPress={handleAddNote}>
-                  <MaterialIcons name="check" size={16} color="#fff" />
-                  <Text style={s.saveNotesBtnText}>Ajouter</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          )}
-
-          {/* Liste des notes */}
-          {noteEntries.length === 0 && !addingNote && (
-            <TouchableOpacity onPress={() => { setAddingNote(true); setNewNoteText(''); }} activeOpacity={0.7}>
-              <Text style={s.notePlaceholder}>Appuyez sur + pour ajouter une note ou un souvenir…</Text>
-            </TouchableOpacity>
-          )}
-          {noteEntries.map((entry, idx) => (
-            <View
-              key={entry.id}
-              style={[s.noteEntry, idx < noteEntries.length - 1 && {borderBottomWidth: 1, borderBottomColor: '#f0ede4'}]}>
-              {editingNoteId === entry.id ? (
-                <>
-                  <TextInput
-                    style={s.notesInput}
-                    value={editingNoteText}
-                    onChangeText={setEditingNoteText}
-                    multiline
-                    textAlignVertical="top"
-                    autoFocus
-                  />
-                  <View style={s.notesActions}>
-                    <TouchableOpacity
-                      style={[s.saveNotesBtn, {backgroundColor: '#e8e0d4'}]}
-                      onPress={() => { setEditingNoteId(null); setEditingNoteText(''); }}>
-                      <Text style={[s.saveNotesBtnText, {color: '#65655c'}]}>Annuler</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      style={[s.saveNotesBtn, {backgroundColor: theme.primary}]}
-                      onPress={handleSaveEditNote}>
-                      <MaterialIcons name="check" size={16} color="#fff" />
-                      <Text style={s.saveNotesBtnText}>Enregistrer</Text>
-                    </TouchableOpacity>
-                  </View>
-                </>
-              ) : (
-                <>
-                  <Text style={s.noteText}>{entry.text}</Text>
-                  <Text style={s.noteDateText}>
-                    {new Date(entry.updatedAt).toLocaleDateString('fr-FR', {day: 'numeric', month: 'short', year: 'numeric'})}
-                  </Text>
-                  <View style={s.noteItemActions}>
-                    <TouchableOpacity
-                      onPress={() => { setEditingNoteId(entry.id); setEditingNoteText(entry.text); }}
-                      hitSlop={{top: 6, right: 6, bottom: 6, left: 6}}
-                      style={s.noteActionBtn}>
-                      <MaterialIcons name="edit" size={15} color={theme.primary} />
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      onPress={() => handleDeleteNote(entry.id)}
-                      hitSlop={{top: 6, right: 6, bottom: 6, left: 6}}
-                      style={s.noteActionBtn}>
-                      <MaterialIcons name="delete-outline" size={15} color="#cc4444" />
-                    </TouchableOpacity>
-                  </View>
-                </>
-              )}
-            </View>
-          ))}
-        </View>
+        {/* ── Rythme de contact, faits marquants, cadeaux ── */}
+        <ContactRhythmCard
+          value={contact.contactFrequencyDays}
+          settings={recontactSettings}
+          disabled={savingRhythm}
+          onChange={handleChangeRhythm}
+        />
+        <ContactNotesSection
+          contactId={contact.id}
+          legacyText={contact.notes}
+          legacyCreatedAt={contact.createdAt ? new Date(contact.createdAt).toISOString() : undefined}
+        />
+        <ContactGiftsSection contactId={contact.id} />
 
         <View style={{height: 40}} />
       </ScrollView>
+      <Modal visible={!!activeChild} animationType="slide" onRequestClose={() => setSelectedChildId(null)}>
+        <View style={s.childModalOverlay}>
+          <Pressable style={StyleSheet.absoluteFillObject} accessible={false} onPress={() => setSelectedChildId(null)} />
+          {selectedChild && <View style={[s.childModalSheet, {paddingBottom: insets.bottom}]}>
+            <View style={s.childModalHeader}>
+              <View style={{flex: 1}}>
+                <Text style={s.childModalTitle}>{selectedChild.firstName}</Text>
+                <Text style={s.familyRole}>{getContactAgeLabel(selectedChild) || "Informations de l'enfant"}</Text>
+              </View>
+              <ModalCloseButton accessibilityLabel="Fermer les informations de l'enfant" onPress={() => setSelectedChildId(null)} />
+            </View>
+            <ScrollView style={{flexShrink: 1}} contentContainerStyle={s.childModalContent}>
+              {(selectedChildBirth || selectedChild.birthYear != null) && <View style={s.childModalSection}>
+                <Text style={s.childModalLabel}>Naissance</Text>
+                <Text style={s.noteText}>{selectedChildBirth ? selectedChildBirth.toLocaleDateString('fr-FR')
+                  : `Année${selectedChild.birthYearEstimated ? ' estimée' : ''} : ${selectedChild.birthYear}`}</Text>
+              </View>}
+              <View style={s.childModalSection}>
+                <Text style={s.childModalLabel}>Sexe</Text>
+                <Text style={s.noteText}>{selectedChild.gender
+                  ? {male: 'Masculin', female: 'Féminin', other: 'Autre'}[selectedChild.gender] : 'Non renseigné'}</Text>
+              </View>
+              <View style={s.childModalSection}>
+                <Text style={s.childModalLabel}>Notes</Text>
+                <Text selectable style={s.noteText}>{selectedChild.notes?.trim() ? selectedChild.notes : 'Aucune note'}</Text>
+              </View>
+              <View style={s.childModalSection}>
+                <Text style={s.childModalLabel}>Cadeaux offerts</Text>
+                {selectedChild.gifts?.length ? selectedChild.gifts.map((gift, index) => (
+                  <View key={`${index}-${gift}`} style={s.childGiftRow}>
+                    <MaterialIcons name="card-giftcard" size={20} color={theme.primary} />
+                    <Text style={[s.noteText, {flex: 1}]}>{gift}</Text>
+                  </View>
+                )) : <Text style={s.noteText}>Aucun cadeau renseigné</Text>}
+              </View>
+            </ScrollView>
+          </View>}
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 };
@@ -1027,6 +947,14 @@ const createStyles = (theme: any) =>
       ...Typography.bodyMd,
       color: '#65655c',
     },
+    childModalOverlay: {flex: 1, justifyContent: 'flex-end'},
+    childModalSheet: {maxHeight: '85%', backgroundColor: '#fcf9f0', borderTopLeftRadius: Radius.xxl, borderTopRightRadius: Radius.xxl},
+    childModalHeader: {flexDirection: 'row', alignItems: 'center', gap: Spacing.md, padding: Spacing.lg, borderBottomWidth: 1, borderBottomColor: '#e8e0d4'},
+    childModalTitle: {...Typography.title, color: '#383830'},
+    childModalContent: {paddingHorizontal: Spacing.lg, paddingBottom: Spacing.lg},
+    childModalSection: {paddingTop: Spacing.base},
+    childModalLabel: {...Typography.titleSm, color: theme.primary, marginBottom: Spacing.sm},
+    childGiftRow: {flexDirection: 'row', alignItems: 'center', gap: Spacing.md, paddingVertical: Spacing.xs},
 
     // Notes
     noteEntry: {

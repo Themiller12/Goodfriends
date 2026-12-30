@@ -40,6 +40,8 @@
 	<string>Goodfriends utilise le microphone pour enregistrer des messages vocaux.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Goodfriends accède à vos photos pour les envoyer dans une conversation.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Goodfriends enregistre les photos des conversations dans votre galerie.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string></string>
 	<key>UILaunchStoryboardName</key>

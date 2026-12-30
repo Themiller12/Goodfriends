@@ -1,4 +1,4 @@
-import React, {useMemo, useState} from 'react';
+import React, {useMemo, useRef, useState} from 'react';
 import {
   View,
   Text,
@@ -11,8 +11,20 @@ import {
 import DateTimePicker from '@react-native-community/datetimepicker';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import Modal from './AppModal';
+import ModalCloseButton from './ModalCloseButton';
+import BirthInformationInput from './BirthInformationInput';
+import {BirthInformation, createBirthDraft, getContactAgeLabel, resolveBirthInformation} from '../utils/birthInformation';
+import {parseBirthDate} from '../utils/birthday';
 import {useTheme} from '../context/ThemeContext';
 import {Child, Contact, FamilyMemberInfo, Relationship, RelationType} from '../types';
+import CommonChildrenModal from './CommonChildrenModal';
+import {
+  CommonChildAssignment,
+  CommonChildCandidate,
+  copyChild,
+  findCommonChildCandidates,
+  mergeChildren,
+} from '../utils/commonChildren';
 import {
   CATEGORY_TITLES,
   DERIVED_TYPES,
@@ -26,6 +38,8 @@ export interface RelationsValue {
   children: Child[];
   familyMembers: FamilyMemberInfo[];
   relationships: Relationship[];
+  // Enfants à ajouter à un conjoint à l'enregistrement du contact (enfants en commun)
+  commonChildren?: CommonChildAssignment[];
 }
 
 interface RelationsEditorProps {
@@ -33,6 +47,8 @@ interface RelationsEditorProps {
   onChange: (value: RelationsValue) => void;
   allContacts: Contact[];
   excludeContactId?: string;
+  // Prénom du contact modifié, utilisé dans la question sur les enfants en commun
+  ownerName?: string;
   onOpenContact?: (contactId: string) => void;
   onDetachChild?: (child: Child) => void;
 }
@@ -55,7 +71,8 @@ const ageLabel = (date?: Date | string): string => {
   if (!date) {
     return '';
   }
-  const birth = new Date(date);
+  const birth = parseBirthDate(date);
+  if (!birth) return '';
   const today = new Date();
   let years = today.getFullYear() - birth.getFullYear();
   let months = today.getMonth() - birth.getMonth();
@@ -80,6 +97,7 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
   onChange,
   allContacts,
   excludeContactId,
+  ownerName,
   onOpenContact,
   onDetachChild,
 }) => {
@@ -87,12 +105,18 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
   const S = useMemo(() => styles(theme.primary), [theme.primary]);
 
   const [form, setForm] = useState<FormState | null>(null);
+  // Conjoint qui vient d'être ajouté et enfants à lui proposer (enfants en commun)
+  const [commonPrompt, setCommonPrompt] = useState<{spouse: Contact; candidates: CommonChildCandidate[]} | null>(null);
+  // Le contenu reste affiché pendant l'animation de fermeture de la modale
+  const lastCommonPrompt = useRef(commonPrompt);
+  if (commonPrompt) lastCommonPrompt.current = commonPrompt;
   const [selectedContactId, setSelectedContactId] = useState('');
   const [relType, setRelType] = useState<RelationType>(RelationType.FRIEND);
   const [customLabel, setCustomLabel] = useState('');
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [dob, setDob] = useState<Date | undefined>(undefined);
+  const [childBirthInfo, setChildBirthInfo] = useState(() => createBirthDraft());
   const [gender, setGender] = useState<Gender | undefined>(undefined);
   const [notes, setNotes] = useState('');
   const [gifts, setGifts] = useState<string[]>([]);
@@ -120,6 +144,7 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
     setFirstName('');
     setLastName('');
     setDob(undefined);
+    setChildBirthInfo(createBirthDraft());
     setGender(undefined);
     setNotes('');
     setGifts([]);
@@ -136,7 +161,7 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
   const openChildEdit = (child: Child) => {
     closeForm();
     setFirstName(child.firstName);
-    setDob(child.dateOfBirth ? new Date(child.dateOfBirth) : undefined);
+    setChildBirthInfo(createBirthDraft(child));
     setGender(child.gender);
     setNotes(child.notes || '');
     setGifts(child.gifts ? [...child.gifts] : []);
@@ -184,6 +209,28 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
     };
     onChange({...value, relationships: [...value.relationships, relationship]});
     closeForm();
+    // Conjoint ajouté : demander, enfant par enfant, s'il est en commun avec lui
+    if (type === RelationType.SPOUSE) {
+      const spouse = allContacts.find(c => c.id === selectedContactId);
+      const candidates = spouse ? findCommonChildCandidates(value.children, excludeContactId, spouse) : [];
+      if (spouse && candidates.length > 0) setCommonPrompt({spouse, candidates});
+    }
+  };
+
+  const submitCommonChildren = (selected: CommonChildCandidate[]) => {
+    const spouse = commonPrompt?.spouse;
+    setCommonPrompt(null);
+    if (!spouse || selected.length === 0) return;
+    // Enfants du conjoint ajoutés à ce contact tout de suite ; enfants de ce contact ajoutés au conjoint à l'enregistrement
+    const toOwner = selected.filter(c => c.owner === 'spouse').map(c => copyChild(c.child));
+    const toSpouse: CommonChildAssignment[] = selected
+      .filter(c => c.owner === 'self')
+      .map(c => ({targetContactId: spouse.id, child: copyChild(c.child)}));
+    onChange({
+      ...value,
+      children: mergeChildren(value.children, toOwner),
+      commonChildren: [...(value.commonChildren ?? []), ...toSpouse],
+    });
   };
 
   const saveFree = () => {
@@ -197,10 +244,17 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
     }
 
     if (form.category === 'children' && form.editingKind !== 'member') {
+      let birth: BirthInformation;
+      try {
+        birth = resolveBirthInformation(childBirthInfo);
+      } catch (error) {
+        Alert.alert('Erreur', error instanceof Error ? error.message : 'Naissance invalide');
+        return;
+      }
       const child: Child = {
         id: form.editingId || newId('child'),
         firstName: name,
-        dateOfBirth: dob,
+        ...birth,
         gender,
         notes: notes.trim() || undefined,
         gifts: gifts.length > 0 ? [...gifts] : undefined,
@@ -252,6 +306,7 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
                 onChange({
                   ...value,
                   relationships: value.relationships.filter(r => r.contactId !== relationship.contactId),
+                  commonChildren: value.commonChildren?.filter(c => c.targetContactId !== relationship.contactId),
                 }),
               )
             }>
@@ -263,9 +318,11 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
   };
 
   const renderChild = (child: Child) => {
-    const age = ageLabel(child.dateOfBirth);
+    const age = child.dateOfBirth ? ageLabel(child.dateOfBirth) : getContactAgeLabel(child);
+    const editing = form?.editingKind === 'child' && form.editingId === child.id;
     return (
-      <View key={`child-${child.id}`} style={S.card}>
+      <View key={`child-${child.id}`} testID={`child-card-${child.id}`} style={[S.card, editing && S.editingCard]}>
+        {editing ? renderForm('children') : <>
         <View style={S.cardInfo}>
           <Text style={S.cardLabel}>Enfant · sans compte lié</Text>
           <Text style={S.cardName}>
@@ -273,14 +330,17 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
             {age ? ` (${age})` : ''}
           </Text>
           {!!child.dateOfBirth && (
-            <Text style={S.cardDetail}>Né(e) le {new Date(child.dateOfBirth).toLocaleDateString('fr-FR')}</Text>
+            <Text style={S.cardDetail}>Né(e) le {parseBirthDate(child.dateOfBirth)?.toLocaleDateString('fr-FR')}</Text>
+          )}
+          {!child.dateOfBirth && child.birthYear != null && (
+            <Text style={S.cardDetail}>Année de naissance{child.birthYearEstimated ? ' estimée' : ''} : {child.birthYear} · Sans rappel d'anniversaire</Text>
           )}
           {!!child.notes && <Text style={S.cardDetail}>{child.notes}</Text>}
           {!!child.gifts && child.gifts.length > 0 && (
             <Text style={S.cardDetail}>Cadeaux : {child.gifts.join(', ')}</Text>
           )}
         </View>
-        <TouchableOpacity style={S.iconButton} onPress={() => openChildEdit(child)}>
+        <TouchableOpacity accessibilityLabel={`Modifier ${child.firstName}`} style={S.iconButton} onPress={() => openChildEdit(child)}>
           <MaterialIcons name="edit" size={18} color={theme.primary} />
         </TouchableOpacity>
         {onDetachChild && (
@@ -297,6 +357,7 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
           }>
           <MaterialIcons name="close" size={20} color="#f44336" />
         </TouchableOpacity>
+        </>}
       </View>
     );
   };
@@ -387,7 +448,7 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
     const editing = !!form.editingId;
     const withDetails = category !== 'relations';
     return (
-      <View style={S.form}>
+      <View style={[S.form, form.editingKind === 'child' && S.inlineForm]}>
         <Text style={S.formTitle}>
           {editing ? 'Modifier' : 'Ajouter'} {category === 'children' ? 'un enfant' : 'une personne'} (sans compte)
         </Text>
@@ -428,6 +489,9 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
 
         {withDetails && (
           <>
+            {category === 'children' && form.editingKind !== 'member'
+              ? <BirthInformationInput value={childBirthInfo} onChange={setChildBirthInfo} />
+              : <>
             <Text style={S.formLabel}>Date de naissance</Text>
             <TouchableOpacity style={S.selector} onPress={() => setShowDatePicker(true)}>
               <Text style={S.selectorText}>
@@ -450,6 +514,7 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
                 }}
               />
             )}
+            </>}
 
             <Text style={S.formLabel}>Sexe</Text>
             <View style={S.genderRow}>
@@ -541,7 +606,7 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
         {linked.map(renderLinked)}
         {members.map(renderMember)}
 
-        {renderForm(category)}
+        {form?.editingKind !== 'child' && renderForm(category)}
 
         {!(form && form.category === category) && (
           <View style={S.addRow}>
@@ -572,13 +637,17 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
       {CATEGORIES.map(renderCategory)}
 
       <Modal
-        animationType="slide"
+        animationType="fade"
         transparent
         statusBarTranslucent
         visible={showContactPicker}
         onRequestClose={() => setShowContactPicker(false)}>
         <View style={S.modalOverlay}>
           <View style={S.modalContainer}>
+            <ModalCloseButton corner accessibilityLabel="Fermer la sélection de contact" onPress={() => {
+              setContactQuery('');
+              setShowContactPicker(false);
+            }} />
             <Text style={S.modalTitle}>Sélectionner un contact</Text>
             <TextInput
               style={[S.input, {marginBottom: 8}]}
@@ -617,13 +686,14 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
       </Modal>
 
       <Modal
-        animationType="slide"
+        animationType="fade"
         transparent
         statusBarTranslucent
         visible={showTypePicker}
         onRequestClose={() => setShowTypePicker(false)}>
         <View style={S.modalOverlay}>
           <View style={S.modalContainer}>
+            <ModalCloseButton corner accessibilityLabel="Fermer le choix du type" onPress={() => setShowTypePicker(false)} />
             <Text style={S.modalTitle}>Type de relation</Text>
             <ScrollView style={{maxHeight: 320}}>
               {typeOptions.map(type => (
@@ -644,6 +714,15 @@ const RelationsEditor: React.FC<RelationsEditorProps> = ({
           </View>
         </View>
       </Modal>
+
+      <CommonChildrenModal
+        visible={!!commonPrompt}
+        ownerName={ownerName || 'Ce contact'}
+        spouseName={(commonPrompt ?? lastCommonPrompt.current)?.spouse.firstName ?? ''}
+        candidates={(commonPrompt ?? lastCommonPrompt.current)?.candidates ?? []}
+        onSubmit={submitCommonChildren}
+        onClose={() => setCommonPrompt(null)}
+      />
     </View>
   );
 };
@@ -679,6 +758,8 @@ const styles = (primary: string) =>
       borderColor: '#e0e0e0',
     },
     cardInfo: {flex: 1},
+    editingCard: {flexDirection: 'column', alignItems: 'stretch', padding: 0, borderColor: primary},
+    inlineForm: {marginTop: 0, borderWidth: 0, backgroundColor: 'transparent'},
     cardLabel: {
       fontSize: 12,
       color: primary,
@@ -808,7 +889,6 @@ const styles = (primary: string) =>
     cancelButtonText: {color: '#666', fontSize: 16, fontWeight: '600'},
     modalOverlay: {
       flex: 1,
-      backgroundColor: 'rgba(0, 0, 0, 0.5)',
       justifyContent: 'center',
       alignItems: 'center',
       padding: 20,
@@ -826,6 +906,7 @@ const styles = (primary: string) =>
       fontWeight: 'bold',
       color: '#333',
       marginBottom: 16,
+      paddingHorizontal: 28,
       textAlign: 'center',
     },
     option: {

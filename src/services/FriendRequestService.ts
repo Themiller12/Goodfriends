@@ -48,12 +48,12 @@ class FriendRequestService {
     }
   }
 
-  // Envoyer une demande d'ami
-  async sendFriendRequest(receiverId: string): Promise<void> {
+  // Envoyer une demande d'ami ; `contactId` : contact déjà créé à relier à cet ami quand la demande sera acceptée
+  async sendFriendRequest(receiverId: string, contactId?: string): Promise<void> {
     try {
       await ApiClient.post<ApiResponse<{id: string}>>(
         `${this.ENDPOINT}?action=send`,
-        {receiverId}
+        contactId ? {receiverId, contactId} : {receiverId}
       );
     } catch (error) {
       console.error('Error sending friend request:', error);
@@ -95,13 +95,18 @@ class FriendRequestService {
     }
   }
 
-  // Accepter une demande d'ami
-  async acceptFriendRequest(requestId: string): Promise<void> {
+  // Accepter une demande d'ami. `linkContactId` : contact existant à relier ; `createNew` : créer un nouveau contact
+  // sans chercher de correspondance. Retourne le contact relié et s'il vient d'être créé.
+  async acceptFriendRequest(
+    requestId: string,
+    options: {linkContactId?: string; createNew?: boolean} = {},
+  ): Promise<{contactId: string; contactCreated: boolean}> {
     try {
-      await ApiClient.post<ApiResponse<any>>(
+      const response = await ApiClient.post<ApiResponse<{contactId1: string; contactCreated: boolean}>>(
         `${this.ENDPOINT}?action=accept`,
-        {requestId}
+        {requestId, ...options}
       );
+      return {contactId: response.data?.contactId1 ?? '', contactCreated: response.data?.contactCreated ?? true};
     } catch (error) {
       console.error('Error accepting friend request:', error);
       throw error;

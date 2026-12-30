@@ -23,7 +23,10 @@ import MyFriendsScreen from '../screens/MyFriendsScreen';
 import SearchUsersScreen from '../screens/SearchUsersScreen';
 import ManageRelationsScreen from '../screens/ManageRelationsScreen';
 import ChatScreen from '../screens/ChatScreen';
+import ShareTargetScreen from '../screens/ShareTargetScreen';
+import AppLockSettingsScreen from '../screens/AppLockSettingsScreen';
 import GroupChatScreen from '../screens/GroupChatScreen';
+import ConversationOptionsScreen from '../screens/ConversationOptionsScreen';
 import ConversationsScreen from '../screens/ConversationsScreen';
 import SettingsScreen from '../screens/SettingsScreen';
 import ThemeSettingsScreen from '../screens/ThemeSettingsScreen';
@@ -317,6 +320,16 @@ const AppNavigator = forwardRef<any, {onReady?: () => void}>((props, ref) => {
           }}
         />
         <Stack.Screen
+          name="ShareTarget"
+          component={ShareTargetScreen}
+          options={{headerShown: false}}
+        />
+        <Stack.Screen
+          name="ConversationOptions"
+          component={ConversationOptionsScreen}
+          options={{headerShown: false}}
+        />
+        <Stack.Screen
           name="Conversations"
           component={ConversationsScreen}
           options={({route}: any) => ({
@@ -351,6 +364,11 @@ const AppNavigator = forwardRef<any, {onReady?: () => void}>((props, ref) => {
           options={{
             headerShown: false,
           }}
+        />
+        <Stack.Screen
+          name="AppLockSettings"
+          component={AppLockSettingsScreen}
+          options={{headerShown: false}}
         />
         <Stack.Screen
           name="Birthdays"

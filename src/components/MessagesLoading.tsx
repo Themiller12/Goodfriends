@@ -3,8 +3,7 @@ import {Animated, Easing, StyleSheet, Text, View, ViewStyle, StyleProp} from 're
 import {useTheme} from '../context/ThemeContext';
 
 interface MessagesLoadingProps {
-  // chat : bulles de messages ; list : lignes de conversations
-  variant: 'chat' | 'list';
+  variant: 'chat' | 'list' | 'profile';
   label?: string;
   style?: StyleProp<ViewStyle>;
 }
@@ -75,7 +74,8 @@ const MessagesLoading: React.FC<MessagesLoadingProps> = ({variant, label, style}
   }, [pulse]);
 
   const skeletonOpacity = pulse.interpolate({inputRange: [0, 1], outputRange: [0.45, 1]});
-  const text = label ?? (variant === 'chat' ? 'Chargement de vos messages…' : 'Chargement de vos conversations…');
+  const text = label ?? (variant === 'profile' ? 'Chargement du contact…'
+    : variant === 'chat' ? 'Chargement de vos messages…' : 'Chargement de vos conversations…');
 
   return (
     <View
@@ -84,7 +84,19 @@ const MessagesLoading: React.FC<MessagesLoadingProps> = ({variant, label, style}
       accessibilityRole="progressbar"
       accessibilityLabel={text}>
       <Animated.View style={[styles.skeletons, {opacity: skeletonOpacity}]}>
-        {variant === 'chat'
+        {variant === 'profile' ? <>
+          <View style={styles.profileHeader}>
+            <View style={[styles.avatar, styles.profileAvatar]} />
+            <View style={[styles.line, {width: '50%'}]} />
+            <View style={[styles.line, styles.lineShort, {width: '32%'}]} />
+          </View>
+          {LIST_ROWS.slice(0, 4).map(i => (
+            <View key={i} style={styles.profileCard}>
+              <View style={[styles.line, {width: '36%'}]} />
+              <View style={[styles.line, styles.lineShort, {width: '68%'}]} />
+            </View>
+          ))}
+        </> : variant === 'chat'
           ? CHAT_ROWS.map((row, i) => (
               <View key={i} style={[styles.chatRow, row.mine ? styles.rowMine : styles.rowOther]}>
                 <View
@@ -128,6 +140,8 @@ const styles = StyleSheet.create({
   },
   skeletons: {
     gap: 14,
+    flexShrink: 1,
+    overflow: 'hidden',
   },
   chatRow: {
     flexDirection: 'row',
@@ -157,6 +171,9 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: 8,
   },
+  profileHeader: {alignItems: 'center', gap: 14, paddingVertical: 16},
+  profileAvatar: {width: 88, height: 88, borderRadius: 44},
+  profileCard: {gap: 10, padding: 16, borderRadius: 16, backgroundColor: '#FFFFFF'},
   line: {
     height: 12,
     borderRadius: 6,

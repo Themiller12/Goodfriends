@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 import {Picker} from '@react-native-picker/picker';
 import Modal from '../components/AppModal';
+import ModalCloseButton from '../components/ModalCloseButton';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import ScreenHeader from '../components/ScreenHeader';
 import LoadingView from '../components/LoadingView';
@@ -240,6 +241,7 @@ const MyGroupsScreen: React.FC<MyGroupsScreenProps> = ({navigation}) => {
         onRequestClose={() => setModalVisible(false)}>
         <View style={styles(theme).modalContainer}>
           <View style={styles(theme).modalContent}>
+            <ModalCloseButton corner accessibilityLabel="Fermer" onPress={() => setModalVisible(false)} />
             <ScrollView showsVerticalScrollIndicator={true} contentContainerStyle={{paddingBottom: 20}}>
               <Text style={styles(theme).modalTitle}>Nouveau groupe</Text>
 
@@ -330,11 +332,7 @@ const MyGroupsScreen: React.FC<MyGroupsScreenProps> = ({navigation}) => {
               <Text style={styles(theme).modalTitle}>
                 {selectedGroup?.name}
               </Text>
-              <TouchableOpacity
-                onPress={() => setContactsModalVisible(false)}
-                style={styles(theme).closeButton}>
-                <Text style={styles(theme).closeButtonText}>✕</Text>
-              </TouchableOpacity>
+              <ModalCloseButton accessibilityLabel="Fermer" onPress={() => setContactsModalVisible(false)} />
             </View>
             
             {groupContacts.length > 0 ? (
@@ -498,7 +496,6 @@ const styles = (theme: any) => StyleSheet.create({
   modalContainer: {
     flex: 1,
     justifyContent: 'flex-end',
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
   },
   modalContent: {
     backgroundColor: '#fff',
@@ -518,15 +515,8 @@ const styles = (theme: any) => StyleSheet.create({
     fontWeight: 'bold',
     color: '#333',
     marginBottom: 20,
+    paddingHorizontal: 28,
     textAlign: 'center',
-  },
-  closeButton: {
-    padding: 5,
-  },
-  closeButtonText: {
-    fontSize: 24,
-    color: '#666',
-    fontWeight: 'bold',
   },
   label: {
     fontSize: 14,

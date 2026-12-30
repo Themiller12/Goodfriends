@@ -231,14 +231,22 @@ class FCMService {
      * Le destinataire a-t-il activé les notifications de messages (messages, réactions, groupes) ?
      * En cas d'erreur (ex. migration non appliquée), on notifie par défaut.
      */
-    public function isMessageNotificationEnabled($db, $userId) {
+    public function isMessageNotificationEnabled($db, $userId, $scope = null, $targetId = null) {
         try {
             $stmt = $db->prepare("SELECT notify_messages FROM user_profiles WHERE user_id = :user_id");
             $stmt->bindParam(':user_id', $userId);
             $stmt->execute();
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
-            return $row ? (int) $row['notify_messages'] === 1 : true;
+            if ($row && (int)$row['notify_messages'] !== 1) return false;
+            if ($scope !== null && $targetId !== null) {
+                $mute = $db->prepare('SELECT muted_until FROM conversation_settings WHERE user_id = :uid AND scope = :scope AND target_id = :target');
+                $mute->execute([':uid' => $userId, ':scope' => $scope, ':target' => $targetId]);
+                $until = (int)($mute->fetchColumn() ?: 0);
+                if ($until === -1 || $until > (int)floor(microtime(true) * 1000)) return false;
+            }
+            return true;
         } catch (Exception $e) {
+            error_log('[FCMService] Préférences de notification indisponibles: ' . $e->getMessage());
             return true;
         }
     }
@@ -265,7 +273,7 @@ class FCMService {
             return false;
         }
 
-        if (!$this->isMessageNotificationEnabled($db, $recipientUserId)) {
+        if (!$this->isMessageNotificationEnabled($db, $recipientUserId, 'dm', $senderId)) {
             return true;
         }
         $token = $tokenInfo['token'];
@@ -363,7 +371,7 @@ class FCMService {
 
         foreach ($memberIds as $memberId) {
             try {
-                if (!$this->isMessageNotificationEnabled($db, $memberId)) {
+                if (!$this->isMessageNotificationEnabled($db, $memberId, 'group', $groupId)) {
                     continue;
                 }
                 $token = $this->getUserToken($db, $memberId);

@@ -8,16 +8,17 @@ import {
   ScrollView,
   Alert,
   Animated,
+  Keyboard,
   Platform,
   Image,
   Linking,
   BackHandler,
 } from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
-import DateTimePicker from '@react-native-community/datetimepicker';
 import {buildBirthdayCalendarUrl} from '../utils/birthday';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import Modal from '../components/AppModal';
+import ModalCloseButton from '../components/ModalCloseButton';
 import {useTheme} from '../context/ThemeContext';
 import ScreenHeader from '../components/ScreenHeader';
 import {Contact, ContactGroup, Child, ProfessionStudy, FamilyMemberInfo, Relationship, RelationType} from '../types';
@@ -26,7 +27,12 @@ import StorageService from '../services/StorageService';
 import CacheService from '../services/CacheService';
 import NotificationService from '../services/NotificationService';
 import LoadingView from '../components/LoadingView';
+import MessagesLoading from '../components/MessagesLoading';
 import RelationsEditor, {RelationsValue} from '../components/RelationsEditor';
+import {applyCommonChildren, CommonChildAssignment} from '../utils/commonChildren';
+import BirthInformationInput from '../components/BirthInformationInput';
+import {createBirthDraft, resolveBirthInformation} from '../utils/birthInformation';
+import {publishSavedContact} from '../utils/savedContact';
 
 interface ContactDetailScreenProps {
   navigation: any;
@@ -44,8 +50,8 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
   const [lastName, setLastName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
-  const [dateOfBirth, setDateOfBirth] = useState<Date | undefined>(undefined);
-  const [showDatePicker, setShowDatePicker] = useState(false);
+  const [birthInfo, setBirthInfo] = useState(() => createBirthDraft());
+  const dateOfBirth = birthInfo.mode === 'date' ? birthInfo.dateOfBirth : undefined;
   const [notes, setNotes] = useState('');
   const [gender, setGender] = useState<'male' | 'female' | 'other' | undefined>(undefined);
   const [allergies, setAllergies] = useState('');
@@ -58,6 +64,8 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
   const [allContacts, setAllContacts] = useState<Contact[]>([]);
   const [photoUri, setPhotoUri] = useState<string | undefined>(undefined);
   const [children, setChildren] = useState<Child[]>([]);
+  // Enfants à ajouter à un conjoint à l'enregistrement (enfants en commun)
+  const [commonChildren, setCommonChildren] = useState<CommonChildAssignment[]>([]);
   const [showGroupPickerModal, setShowGroupPickerModal] = useState(false);
   const [messageModalVisible, setMessageModalVisible] = useState(false);
   const [selectedMessageIndex, setSelectedMessageIndex] = useState(0);
@@ -86,9 +94,12 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
 
   const currentSnapshot = JSON.stringify({
     firstName, lastName, email, phone,
-    dateOfBirth: dateOfBirth ? new Date(dateOfBirth).toISOString() : null,
+    birthInfo: {
+      mode: birthInfo.mode,
+      value: birthInfo.mode === 'date' ? dateOfBirth?.toISOString() : birthInfo.mode === 'year' ? birthInfo.year : birthInfo.age,
+    },
     notes, gender, allergies, travels, selectedGroupId, photoUri,
-    children, professionsStudies, familyMembers,
+    children, professionsStudies, familyMembers, commonChildren,
     relationships: contact?.relationships ?? [],
   });
   const isDirty = baseline !== null && baseline !== currentSnapshot;
@@ -235,9 +246,7 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
       setLastName(foundContact.lastName);
       setEmail(foundContact.email || '');
       setPhone(foundContact.phone || '');
-      setDateOfBirth(
-        foundContact.dateOfBirth ? new Date(foundContact.dateOfBirth) : undefined,
-      );
+      setBirthInfo(createBirthDraft(foundContact));
       setNotes(foundContact.notes || '');
       setGender(foundContact.gender);
       setAllergies(foundContact.allergies || '');
@@ -271,6 +280,9 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
                 firstName: child.firstName,
                 lastName: '',
                 dateOfBirth: child.dateOfBirth,
+                birthYear: child.birthYear,
+                birthYearEstimated: child.birthYearEstimated,
+                age: child.age,
                 notes: [
                   child.notes,
                   child.gifts && child.gifts.length > 0
@@ -302,6 +314,7 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
   const handleRelationsChange = (value: RelationsValue) => {
     setChildren(value.children);
     setFamilyMembers(value.familyMembers);
+    setCommonChildren(value.commonChildren ?? []);
     setContact(prev => (prev ? {...prev, relationships: value.relationships} : prev));
   };
 
@@ -497,8 +510,12 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
       return;
     }
 
+    // Fermer le clavier avant l'enregistrement : il ne doit pas se replier pendant la transition de retour.
+    Keyboard.dismiss();
     setLoading(true);
+    let leaving = false;
     try {
+      const birth = resolveBirthInformation(birthInfo);
       // Utiliser le state contact actuel qui a été mis à jour par handleDeleteRelation
       const updatedContact: Contact = {
         ...contact!,
@@ -506,8 +523,10 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
         lastName,
         email,
         phone,
-        dateOfBirth,
-        age: dateOfBirth ? ContactService.calculateAge(dateOfBirth) : undefined,
+        dateOfBirth: birth.dateOfBirth,
+        birthYear: birth.birthYear,
+        birthYearEstimated: birth.birthYearEstimated,
+        age: birth.age,
         notes,
         gender,
         allergies: allergies || undefined,
@@ -521,6 +540,12 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
       };
 
       await StorageService.updateContact(updatedContact);
+      // Enfants en commun avec un conjoint : ajoutés au conjoint une fois ce contact enregistré (sans doublon)
+      if (commonChildren.length > 0) {
+        await applyCommonChildren(commonChildren, await StorageService.getContacts(), saved => StorageService.updateContact(saved));
+      }
+      NotificationService.cancelBirthdayNotificationsForContact(contactId);
+      (contact?.children || []).forEach(child => NotificationService.cancelBirthdayNotificationsForChild(child.id));
 
       // ── Sync bidirectionnelle des membres de la famille ──────────────────
       // Si A a des membres famille hors-Goodfriends, les propager aux contacts
@@ -563,15 +588,22 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
       // Invalider le cache pour forcer une synchronisation avec l'API
       await CacheService.invalidateCache('contacts');
 
-      // Les dates d'anniversaire (contact ou enfants) ont pu changer : replanifier les rappels
-      NotificationService.scheduleAllBirthdayNotifications().catch(() => {});
+      // Utiliser le contact enregistré, pas une éventuelle ancienne réponse du cache.
+      NotificationService.scheduleBirthdayNotificationsForContact(updatedContact).catch(error =>
+        console.error('[ContactDetail] Replanification des anniversaires impossible:', error),
+      );
 
       bypassLeaveRef.current = true;
+      publishSavedContact(updatedContact);
+      // Le formulaire est l'état de référence : plus de bandeau « non enregistré » pendant la transition.
+      setBaseline(currentSnapshot);
+      leaving = true;
       navigation.goBack();
     } catch (error: any) {
       Alert.alert('Erreur', error.message);
     } finally {
-      setLoading(false);
+      // En cas de succès, l'overlay reste affiché jusqu'à la fin de la transition (l'écran est démonté).
+      if (!leaving) setLoading(false);
     }
   };
   handleSaveRef.current = handleSave;
@@ -598,13 +630,6 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
         },
       ],
     );
-  };
-
-  const onDateChange = (event: any, selectedDate?: Date) => {
-    setShowDatePicker(Platform.OS === 'ios');
-    if (selectedDate) {
-      setDateOfBirth(selectedDate);
-    }
   };
 
   const handleSelectPhoto = async () => {
@@ -648,7 +673,12 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
   if (!contact) {
     return (
       <View style={styles(theme).container}>
-        <Text>Chargement...</Text>
+        {loadingContact ? <MessagesLoading variant="profile" label="Chargement du contact…" /> : <>
+          <Text>Contact introuvable</Text>
+          <TouchableOpacity onPress={() => navigation.goBack()}>
+            <Text style={{color: theme.primary, padding: 16}}>Retour</Text>
+          </TouchableOpacity>
+        </>}
       </View>
     );
   }
@@ -705,28 +735,7 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
           autoCapitalize="words"
         />
 
-        {/* Date de naissance */}
-        <Text style={styles(theme).label}>Date de naissance</Text>
-        <TouchableOpacity
-          style={styles(theme).dateButton}
-          onPress={() => setShowDatePicker(true)}>
-          <Text style={styles(theme).dateButtonText}>
-            {dateOfBirth
-              ? dateOfBirth.toLocaleDateString('fr-FR')
-              : 'Sélectionner une date'}
-          </Text>
-        </TouchableOpacity>
-
-        {showDatePicker && (
-          <DateTimePicker
-            value={dateOfBirth || new Date()}
-            mode="date"
-            display="default"
-            onChange={onDateChange}
-            minimumDate={new Date(1900, 0, 1)}
-            maximumDate={new Date()}
-          />
-        )}
+        <BirthInformationInput value={birthInfo} onChange={setBirthInfo} />
 
         {/* Signe astrologique (calculé automatiquement) */}
         {dateOfBirth && (
@@ -773,7 +782,7 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
                 <TouchableOpacity
                   style={styles(theme).calendarIconButton}
                   onPress={handleAddToCalendar}>
-                  <MaterialIcons name="event" size={20} color={theme.primary} />
+                  <MaterialIcons name="event" size={20} color="#FFF" />
                 </TouchableOpacity>
 
                 {calculateDaysUntilBirthday(dateOfBirth) <= 7 && phone && (
@@ -794,10 +803,12 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
             children,
             familyMembers,
             relationships: contact.relationships || [],
+            commonChildren,
           }}
           onChange={handleRelationsChange}
           allContacts={allContacts}
           excludeContactId={contactId}
+          ownerName={firstName}
           onOpenContact={id => navigation.navigate('ContactDetail', {contactId: id})}
           onDetachChild={handleDetachChild}
         />
@@ -1018,13 +1029,14 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
 
       {/* Modal pour envoyer un message d'anniversaire */}
       <Modal
-        animationType="slide"
+        animationType="fade"
         transparent={true}
         statusBarTranslucent={true}
         visible={messageModalVisible}
         onRequestClose={() => setMessageModalVisible(false)}>
         <View style={styles(theme).modalOverlay}>
           <View style={styles(theme).modalContainer}>
+            <ModalCloseButton corner accessibilityLabel="Fermer" onPress={() => setMessageModalVisible(false)} />
             <Text style={styles(theme).modalTitle}>
               Souhaiter un bon anniversaire à {firstName}
             </Text>
@@ -1103,13 +1115,14 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
 
       {/* Modal Sélectionner Groupe */}
       <Modal
-        animationType="slide"
+        animationType="fade"
         transparent={true}
         statusBarTranslucent={true}
         visible={showGroupPickerModal}
         onRequestClose={() => setShowGroupPickerModal(false)}>
         <View style={styles(theme).modalOverlay}>
           <View style={styles(theme).modalContainer}>
+            <ModalCloseButton corner accessibilityLabel="Fermer" onPress={() => setShowGroupPickerModal(false)} />
             <Text style={styles(theme).modalTitle}>Sélectionner un groupe</Text>
             <ScrollView style={{maxHeight: 320}}>
               <TouchableOpacity
@@ -1159,9 +1172,10 @@ const ContactDetailScreen: React.FC<ContactDetailScreenProps> = ({
 
     </ScrollView>
 
-    {(loadingContact || loading) && (
-      <LoadingView overlay label={loading ? 'Enregistrement…' : 'Chargement du contact…'} />
-    )}
+    {loadingContact && !loading && <View style={[StyleSheet.absoluteFillObject, {backgroundColor: theme.background}]}>
+      <MessagesLoading variant="profile" label="Chargement du contact…" />
+    </View>}
+    {loading && <LoadingView overlay label="Enregistrement…" />}
 
     {isDirty && !saveButtonVisible && !loading && (
       <TouchableOpacity
@@ -1793,7 +1807,7 @@ const styles = (theme: any) => StyleSheet.create({
     gap: 8,
   },
   calendarIconButton: {
-    backgroundColor: '#4CAF50',
+    backgroundColor: theme.primary,
     width: 40,
     height: 40,
     borderRadius: 20,
@@ -1828,7 +1842,6 @@ const styles = (theme: any) => StyleSheet.create({
   // Styles pour le modal
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
     justifyContent: 'center',
     alignItems: 'center',
     padding: 20,
@@ -1850,6 +1863,7 @@ const styles = (theme: any) => StyleSheet.create({
     fontWeight: 'bold',
     color: '#333',
     marginBottom: 20,
+    paddingHorizontal: 28,
     textAlign: 'center',
   },
   modalLabel: {

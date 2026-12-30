@@ -33,7 +33,9 @@ import MessageService from '../services/MessageService';
 import FriendRequestService from '../services/FriendRequestService';
 import OnlineStatusService from '../services/OnlineStatusService';
 import OnlineIndicator from '../components/OnlineIndicator';
+import MessagesLoading from '../components/MessagesLoading';
 import {useTheme} from '../context/ThemeContext';
+import {getContactAgeLabel} from '../utils/birthInformation';
 
 interface HomeScreenProps {
   navigation: any;
@@ -46,9 +48,13 @@ const HomeScreen: React.FC<HomeScreenProps> = ({navigation}) => {
   const insets = useSafeAreaInsets();
   const styles = useMemo(() => createStyles(theme, insets.top), [theme, insets.top]);
   const [contacts, setContacts] = useState<Contact[]>([]);
+  const [loadingContacts, setLoadingContacts] = useState(true);
+  const [contactsError, setContactsError] = useState(false);
   const [groups, setGroups] = useState<ContactGroup[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
-  const [filteredContacts, setFilteredContacts] = useState<Contact[]>([]);
+  const filteredContacts = useMemo(() => searchQuery ? contacts.filter(contact =>
+    contact.firstName.toLowerCase().includes(searchQuery.toLowerCase()) ||
+    contact.lastName.toLowerCase().includes(searchQuery.toLowerCase())) : contacts, [contacts, searchQuery]);
   const [viewMode, setViewMode] = useState<'graph' | 'list'>('graph');
   const [rotationY, setRotationY] = useState(0);
   const [rotationX, setRotationX] = useState(0);
@@ -114,33 +120,23 @@ const HomeScreen: React.FC<HomeScreenProps> = ({navigation}) => {
     });
   }, []);
 
-  useEffect(() => {
-    if (searchQuery) {
-      const filtered = contacts.filter(
-        contact =>
-          contact.firstName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          contact.lastName.toLowerCase().includes(searchQuery.toLowerCase()),
-      );
-      setFilteredContacts(filtered);
-    } else {
-      setFilteredContacts(contacts);
-    }
-  }, [searchQuery, contacts]);
-
-  
-
   const loadContacts = async () => {
-    // Affichage instantané depuis le cache
-    const cached = await CacheService.getCachedContacts();
-    if (cached && cached.length > 0) {
-      setContacts(cached);
-      setFilteredContacts(cached);
+    setContactsError(false);
+    try {
+      const cached = await CacheService.getCachedContacts();
+      if (cached) {
+        setContacts(cached);
+        setLoadingContacts(false);
+      }
+      await CacheService.invalidateCache('contacts');
+      const loadedContacts = await StorageService.getContacts();
+      setContacts(loadedContacts);
+    } catch (error) {
+      console.error('[HomeScreen] Erreur chargement du réseau:', error);
+      setContactsError(true);
+    } finally {
+      setLoadingContacts(false);
     }
-    // Rafraîchissement en fond
-    await CacheService.invalidateCache('contacts');
-    const loadedContacts = await StorageService.getContacts();
-    setContacts(loadedContacts);
-    setFilteredContacts(loadedContacts);
   };
 
   useEffect(() => {
@@ -225,7 +221,6 @@ const HomeScreen: React.FC<HomeScreenProps> = ({navigation}) => {
       await CacheService.invalidateCache('contacts');
       const freshContacts = await StorageService.getContacts();
       setContacts(freshContacts);
-      setFilteredContacts(freshContacts);
     } catch (error) {
       console.log('[HomeScreen] Erreur refresh contacts:', error);
     }
@@ -449,9 +444,7 @@ const HomeScreen: React.FC<HomeScreenProps> = ({navigation}) => {
       const initials =
         (item.firstName?.[0] || '').toUpperCase() +
         (item.lastName?.[0] || '').toUpperCase();
-      const subtitle = item.age
-        ? `${item.age} ans`
-        : item.email || item.phone || '';
+      const subtitle = getContactAgeLabel(item) || item.email || item.phone || '';
 
       return (
         <TouchableOpacity
@@ -604,7 +597,11 @@ const HomeScreen: React.FC<HomeScreenProps> = ({navigation}) => {
         </View>
       )}
 
-      {viewMode === 'graph' ? (
+      {contactsError && <TouchableOpacity accessibilityRole="button" style={{padding: Spacing.base}}
+        onPress={() => {if (contacts.length === 0) setLoadingContacts(true); loadContacts();}}>
+        <Text style={styles.emptyText}>Chargement du réseau impossible. Réessayer</Text>
+      </TouchableOpacity>}
+      {loadingContacts ? <MessagesLoading variant="list" label="Chargement de votre réseau…" /> : viewMode === 'graph' ? (
         <GestureDetector
           gesture={Gesture.Pan()
             .onBegin(() => {

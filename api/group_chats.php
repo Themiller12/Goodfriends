@@ -20,6 +20,8 @@ $signedAttachmentRequest = $method === 'GET' && $action === 'attachment' && isse
 $userId = $signedAttachmentRequest ? null : verifyToken();
 
 const GROUP_MAX_MEMBERS = 50;
+// Taille d'une page de messages de groupe (les images sont incluses : page plus petite que pour les conversations privées)
+const GROUP_MESSAGES_PAGE_SIZE = 50;
 const GROUP_MAX_TEXT_LENGTH = 5000;
 const GROUP_MAX_IMAGE_BASE64_LENGTH = 7000000;
 
@@ -148,6 +150,22 @@ try {
                     sendResponse(false, 'Accès refusé', null, 403);
                 }
 
+                // Pagination : par défaut les derniers messages ; `before` (+ `beforeId`) charge la page précédente
+                $before = isset($_GET['before']) && $_GET['before'] !== '' ? (string)$_GET['before'] : null;
+                $beforeId = isset($_GET['beforeId']) ? (string)$_GET['beforeId'] : '';
+                $cursorParams = [':gid' => $groupId, ':uid' => $userId];
+                $cursorCondition = '';
+                if ($before !== null) {
+                    $cursorParams[':before'] = $before;
+                    if ($beforeId !== '') {
+                        $cursorCondition = ' AND (m.created_at < :before OR (m.created_at = :same_time AND m.id < :before_id))';
+                        $cursorParams[':same_time'] = $before;
+                        $cursorParams[':before_id'] = $beforeId;
+                    } else {
+                        $cursorCondition = ' AND m.created_at < :before';
+                    }
+                }
+
                 $stmt = $db->prepare(
                     "SELECT m.id, m.sender_id AS senderId, m.sender_name AS senderName, m.message AS text,
                             m.image_data AS imageBase64, m.image_mime AS imageMime,
@@ -160,11 +178,13 @@ try {
                             m.created_at AS createdAt
                      FROM group_chat_messages m
                      LEFT JOIN group_message_payloads p ON p.message_id = m.id AND p.user_id = :uid
-                     WHERE m.group_id = :gid
-                     ORDER BY m.created_at ASC"
+                     WHERE m.group_id = :gid" . $cursorCondition . "
+                     ORDER BY m.created_at DESC, m.id DESC
+                     LIMIT " . GROUP_MESSAGES_PAGE_SIZE
                 );
-                $stmt->execute([':gid' => $groupId, ':uid' => $userId]);
-                $messages = $stmt->fetchAll(PDO::FETCH_ASSOC);
+                $stmt->execute($cursorParams);
+                // Les messages sont renvoyés du plus ancien au plus récent
+                $messages = array_reverse($stmt->fetchAll(PDO::FETCH_ASSOC));
 
                 foreach ($messages as &$attMsg) {
                     $attMsg['isEncrypted'] = (int)$attMsg['isEncrypted'] === 1;
@@ -218,33 +238,48 @@ try {
             $groups = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
             $result = [];
+            $membersByGroup = [];
+            $lastMessageByGroup = [];
+            if (!empty($groups)) {
+                // Membres et dernier message de tous les groupes en deux requêtes (au lieu de deux par groupe)
+                $groupIds = array_column($groups, 'id');
+                $placeholders = implode(',', array_fill(0, count($groupIds), '?'));
+
+                $mStmt = $db->prepare(
+                    "SELECT group_id, user_id AS userId, first_name AS firstName, last_name AS lastName, photo
+                     FROM group_chat_members WHERE group_id IN ($placeholders)"
+                );
+                $mStmt->execute($groupIds);
+                while ($m = $mStmt->fetch(PDO::FETCH_ASSOC)) {
+                    $membersByGroup[$m['group_id']][] = $m;
+                }
+
+                $lStmt = $db->prepare(
+                    "SELECT m.group_id, m.id, m.sender_id AS senderId, m.sender_name AS senderName,
+                            m.message AS text, m.created_at AS createdAt
+                     FROM group_chat_messages m
+                     WHERE m.group_id IN ($placeholders)
+                       AND m.created_at = (SELECT MAX(l.created_at) FROM group_chat_messages l WHERE l.group_id = m.group_id)"
+                );
+                $lStmt->execute($groupIds);
+                while ($l = $lStmt->fetch(PDO::FETCH_ASSOC)) {
+                    $groupOfMessage = $l['group_id'];
+                    unset($l['group_id']);
+                    $lastMessageByGroup[$groupOfMessage] = $l;
+                }
+            }
+
             foreach ($groups as $g) {
                 $gid = $g['id'];
-
-                // Membres
-                $mStmt = $db->prepare(
-                    "SELECT user_id AS userId, first_name AS firstName, last_name AS lastName, photo
-                     FROM group_chat_members WHERE group_id = :gid"
-                );
-                $mStmt->execute([':gid' => $gid]);
-                $members = $mStmt->fetchAll(PDO::FETCH_ASSOC);
-
-                // Dernier message
-                $lStmt = $db->prepare(
-                    "SELECT id, sender_id AS senderId, sender_name AS senderName,
-                            message AS text, created_at AS createdAt
-                     FROM group_chat_messages
-                     WHERE group_id = :gid
-                     ORDER BY created_at DESC LIMIT 1"
-                );
-                $lStmt->execute([':gid' => $gid]);
-                $lastMsg = $lStmt->fetch(PDO::FETCH_ASSOC);
+                $members = $membersByGroup[$gid] ?? [];
+                $lastMsg = $lastMessageByGroup[$gid] ?? null;
 
                 $result[] = [
                     'id'        => $g['id'],
                     'name'      => $g['name'],
                     'createdBy' => $g['created_by'],
                     'createdAt' => $g['created_at'],
+                    'createdBy' => $g['created_by'],
                     'updatedAt' => $g['updated_at'],
                     'members'   => array_map(function($m) {
                         return [
@@ -294,6 +329,7 @@ try {
                 }
 
                 // Chercher une réaction existante de cet utilisateur
+                $groupId = $checkStmt->fetchColumn();
                 $existingStmt = $db->prepare(
                     "SELECT id, emoji FROM group_message_reactions WHERE message_id = :mid AND user_id = :uid"
                 );
@@ -323,12 +359,12 @@ try {
                             $reactorName = trim(($reactor['first_name'] ?? '') . ' ' . ($reactor['last_name'] ?? '')) ?: 'Quelqu\'un';
                             $fcm = new FCMService();
                             $token = $fcm->getUserToken($db, $msgRow['sender_id']);
-                            if ($token && $fcm->isMessageNotificationEnabled($db, $msgRow['sender_id'])) {
+                            if ($token && $fcm->isMessageNotificationEnabled($db, $msgRow['sender_id'], 'group', $groupId)) {
                                 $fcm->sendNotification(
                                     $token,
                                     "$reactorName a réagi",
                                     "$reactorName a réagi $emojiDisplay à votre message",
-                                    ['type' => 'reaction', 'messageId' => $messageId, 'emoji' => $emoji, 'reactorId' => (string)$userId],
+                                    ['type' => 'reaction', 'messageId' => $messageId, 'emoji' => $emoji, 'reactorId' => (string)$userId, 'groupId' => (string)$groupId],
                                     'reaction_' . $messageId
                                 );
                             }
@@ -360,13 +396,13 @@ try {
                     $reactorName = trim(($reactor['first_name'] ?? '') . ' ' . ($reactor['last_name'] ?? '')) ?: 'Quelqu\'un';
                     $fcm = new FCMService();
                     $token = $fcm->getUserToken($db, $msgRow['sender_id']);
-                    if ($token && $fcm->isMessageNotificationEnabled($db, $msgRow['sender_id'])) {
+                    if ($token && $fcm->isMessageNotificationEnabled($db, $msgRow['sender_id'], 'group', $groupId)) {
                         $preview = !empty($msgRow['sender_name']) ? $msgRow['sender_name'] : 'votre message';
                         $fcm->sendNotification(
                             $token,
                             "$reactorName a réagi",
                             "$reactorName a réagi $emojiDisplay à votre message",
-                            ['type' => 'reaction', 'messageId' => $messageId, 'emoji' => $emoji, 'reactorId' => (string)$userId],
+                            ['type' => 'reaction', 'messageId' => $messageId, 'emoji' => $emoji, 'reactorId' => (string)$userId, 'groupId' => (string)$groupId],
                             'reaction_' . $messageId
                         );
                     }
@@ -709,11 +745,14 @@ try {
 
         // ── PUT ──────────────────────────────────────────────────────────────────
         case 'PUT':
-            // Renommer un groupe (tous les membres peuvent)
             $groupId = $data['id'] ?? '';
-            $name    = $data['name'] ?? '';
-            if (empty($groupId) || empty($name)) {
-                sendResponse(false, 'id et name requis', null, 400);
+            $name = $data['name'] ?? null;
+            $members = $data['members'] ?? null;
+            if (!is_string($groupId) || $groupId === '' || ($name === null && $members === null)) {
+                sendResponse(false, 'id et modifications requis', null, 400);
+            }
+            if ($name !== null && (!is_string($name) || trim($name) === '' || mb_strlen(trim($name)) > 100)) {
+                sendResponse(false, 'Nom invalide', null, 400);
             }
             $checkStmt = $db->prepare(
                 "SELECT 1 FROM group_chat_members WHERE group_id = :gid AND user_id = :uid"
@@ -722,9 +761,47 @@ try {
             if ($checkStmt->rowCount() === 0) {
                 sendResponse(false, 'Accès refusé', null, 403);
             }
-            $db->prepare("UPDATE group_chats SET name = :name, updated_at = NOW() WHERE id = :id")
-               ->execute([':name' => $name, ':id' => $groupId]);
-            sendResponse(true, 'Groupe renommé');
+            if ($members !== null) {
+                $owner = $db->prepare('SELECT created_by FROM group_chats WHERE id = :id');
+                $owner->execute([':id' => $groupId]);
+                $creatorId = $owner->fetchColumn();
+                if ($creatorId !== $userId) sendResponse(false, 'Seul le créateur peut gérer les membres', null, 403);
+                if (!is_array($members) || count($members) < 2) {
+                    sendResponse(false, 'Le groupe doit contenir au moins 2 membres', null, 400);
+                }
+                $ids = [];
+                foreach ($members as $member) {
+                    $id = is_array($member) ? ($member['userId'] ?? null) : null;
+                    if (!is_string($id) || $id === '' || strlen($id) > 50) sendResponse(false, 'Membre invalide', null, 400);
+                    $ids[] = $id;
+                }
+                $ids = array_values(array_unique($ids));
+                if (count($ids) < 2 || !in_array($creatorId, $ids, true)) {
+                    sendResponse(false, 'Le créateur doit rester membre du groupe', null, 400);
+                }
+                $existing = $db->prepare('SELECT user_id FROM group_chat_members WHERE group_id = :gid');
+                $existing->execute([':gid' => $groupId]);
+                $existingIds = $existing->fetchAll(PDO::FETCH_COLUMN);
+                foreach (array_diff($ids, $existingIds) as $id) {
+                    if (!areMutualFriends($db, $userId, $id)) sendResponse(false, 'Ajoutez uniquement vos amis', null, 403);
+                }
+                $db->beginTransaction();
+                $placeholders = implode(',', array_fill(0, count($ids), '?'));
+                $db->prepare("DELETE FROM group_chat_members WHERE group_id = ? AND user_id NOT IN ($placeholders)")
+                   ->execute(array_merge([$groupId], $ids));
+                $insert = $db->prepare(
+                    'INSERT IGNORE INTO group_chat_members (group_id, user_id, first_name, last_name, photo)
+                     SELECT :gid, id, first_name, last_name, photo FROM users WHERE id = :uid'
+                );
+                foreach ($ids as $id) $insert->execute([':gid' => $groupId, ':uid' => $id]);
+                $db->prepare('UPDATE group_chats SET updated_at = NOW() WHERE id = :id')->execute([':id' => $groupId]);
+            }
+            if ($name !== null) {
+                $db->prepare("UPDATE group_chats SET name = :name, updated_at = NOW() WHERE id = :id")
+                   ->execute([':name' => trim($name), ':id' => $groupId]);
+            }
+            if ($db->inTransaction()) $db->commit();
+            sendResponse(true, 'Groupe mis à jour');
             break;
 
         // ── DELETE ───────────────────────────────────────────────────────────────
@@ -769,5 +846,6 @@ try {
             sendResponse(false, 'Méthode non autorisée', null, 405);
     }
 } catch (Exception $e) {
+    if ($db->inTransaction()) $db->rollBack();
     sendServerError($e);
 }

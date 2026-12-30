@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useRef, useMemo } from 'react';
 import {
   View,
   Text,
@@ -14,9 +14,9 @@ import {
   ScrollView,
   Platform,
 } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import Modal from '../components/AppModal';
+import ModalCloseButton from '../components/ModalCloseButton';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -45,12 +45,11 @@ const ConversationsScreen: React.FC = () => {
   const insets = useSafeAreaInsets();
   const S = styles(theme, insets.top);
 
-  const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [groupChats, setGroupChats] = useState<GroupChat[]>([]);
   const [unified, setUnified] = useState<UnifiedItem[]>([]);
-  const [filtered, setFiltered] = useState<UnifiedItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [totalUnread, setTotalUnread] = useState(0);
   const [onlineStatuses, setOnlineStatuses] = useState<Record<string, boolean>>({});
@@ -66,34 +65,33 @@ const ConversationsScreen: React.FC = () => {
   const [creatingGroup, setCreatingGroup] = useState(false);
 
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const loadInProgressRef = useRef(false);
 
   // Pré-peupler depuis le cache AsyncStorage sans spinner
   const loadFromCache = useCallback(async () => {
     try {
-      const [cachedConvs, rawGroups, cachedContacts] = await Promise.all([
-        CacheService.getCachedConversations(),
-        AsyncStorage.getItem('@group_chats_cache'),
-        CacheService.getCachedContacts(),
-      ]);
-      if (cachedContacts) setLocalContacts(cachedContacts);
-      const convs: Conversation[] = cachedConvs ?? [];
-      const groups: GroupChat[] = rawGroups ? JSON.parse(rawGroups) : [];
-      if (convs.length > 0 || groups.length > 0) {
+      const cached = await CacheService.getCachedConversationList();
+      if (cached) {
+        const {conversations: convs, groups, contacts} = cached;
+        setLocalContacts(contacts);
         const merged = buildUnified(convs, groups);
         setUnified(merged);
-        applyFilter(merged, searchQuery);
+        setLoadError(false);
         setTotalUnread(convs.reduce((s, c) => s + c.unreadCount, 0));
         setLoading(false);
       }
-    } catch { /* ignore */ }
+    } catch (error) {
+      console.error('[ConversationsScreen] Cache indisponible:', error);
+    }
   }, []);
 
   useFocusEffect(
     useCallback(() => {
       // 1. Afficher le cache immédiatement
-      loadFromCache();
-      // 2. Rafraîchir depuis l'API en arrière-plan
-      loadAll(true);
+      let active = true;
+      loadFromCache().then(() => {
+        if (active) loadAll(true, true);
+      });
 
       pollingRef.current = setInterval(async () => {
         loadAll(true);
@@ -104,6 +102,7 @@ const ConversationsScreen: React.FC = () => {
       }, 5000);
 
       return () => {
+        active = false;
         if (pollingRef.current) clearInterval(pollingRef.current);
       };
     }, [])
@@ -126,23 +125,25 @@ const ConversationsScreen: React.FC = () => {
     return items;
   };
 
-  const loadAll = async (silent = false) => {
+  const loadAll = async (silent = false, showSync = false) => {
+    if (loadInProgressRef.current) return;
+    loadInProgressRef.current = true;
+    if (showSync) setSyncing(true);
     try {
-      if (!silent) setLoading(true);
-
-      const [convs, groups] = await Promise.all([
-        MessageService.getConversations(),
+      const [convs, groups, contacts] = await Promise.all([
+        MessageService.getConversations(true),
         GroupChatService.getAll(),
+        StorageService.getContacts(),
       ]);
       groups.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
 
-      setConversations(convs);
-      setGroupChats(groups);
-      StorageService.getContacts().then(setLocalContacts).catch(() => {});
+      setLocalContacts(contacts);
 
       const merged = buildUnified(convs, groups);
       setUnified(merged);
-      applyFilter(merged, searchQuery);
+      CacheService.cacheConversationList({conversations: convs, groups, contacts}).catch(error =>
+        console.error('[ConversationsScreen] Sauvegarde du cache impossible:', error),
+      );
 
       const ids = convs.map(c => c.otherUserId);
       if (ids.length > 0) {
@@ -151,23 +152,27 @@ const ConversationsScreen: React.FC = () => {
 
       const unread = convs.reduce((sum, c) => sum + c.unreadCount, 0);
       setTotalUnread(unread);
+      setLoadError(false);
       // Le serveur a répondu : "Aucune conversation" devient une information fiable
       setLoading(false);
     } catch (error) {
+      console.error('[ConversationsScreen] Chargement impossible:', error);
+      setLoadError(true);
       if (!silent) Alert.alert('Erreur', 'Impossible de charger les conversations');
     } finally {
-      if (!silent) setLoading(false);
+      loadInProgressRef.current = false;
+      setLoading(false);
       setRefreshing(false);
+      setSyncing(false);
     }
   };
 
-  const applyFilter = (items: UnifiedItem[], query: string) => {
+  const filterItems = (items: UnifiedItem[], query: string) => {
     if (!query.trim()) {
-      setFiltered(items);
-      return;
+      return items;
     }
     const q = query.toLowerCase();
-    setFiltered(items.filter(item => {
+    return items.filter(item => {
       if (item.kind === 'dm') {
         const c = item.conv;
         return (
@@ -185,12 +190,12 @@ const ConversationsScreen: React.FC = () => {
           )
         );
       }
-    }));
+    });
   };
+  const filtered = useMemo(() => filterItems(unified, searchQuery), [unified, searchQuery]);
 
   const handleSearchChange = (text: string) => {
     setSearchQuery(text);
-    applyFilter(unified, text);
   };
 
   const handleRefresh = () => {
@@ -409,6 +414,13 @@ const ConversationsScreen: React.FC = () => {
       </View>
 
       {/* List */}
+      <View style={{flex: 1}}>
+      {syncing && !refreshing && (
+        <View style={S.syncBadge} pointerEvents="none">
+          <ActivityIndicator size="small" color={theme.primary} />
+          <Text style={S.syncText}>Actualisation…</Text>
+        </View>
+      )}
       <FlatList
         data={filtered}
         renderItem={renderItem}
@@ -418,13 +430,15 @@ const ConversationsScreen: React.FC = () => {
         ListEmptyComponent={
           <View style={S.emptyContainer}>
             <MaterialIcons name="chat-bubble-outline" size={48} color={Neutral[300]} />
-            <Text style={S.emptyText}>Aucune conversation</Text>
+            <Text style={S.emptyText}>{loadError ? 'Chargement impossible' : 'Aucune conversation'}</Text>
             <Text style={S.emptySubtext}>
-              {searchQuery ? 'Aucun résultat trouvé' : 'Commencez à discuter avec vos contacts GoodFriends'}
+              {loadError ? 'Vérifiez votre connexion puis réessayez.' : searchQuery ? 'Aucun résultat trouvé' : 'Commencez à discuter avec vos contacts GoodFriends'}
             </Text>
+            {loadError && <TouchableOpacity onPress={handleRefresh}><Text style={{color: theme.primary}}>Réessayer</Text></TouchableOpacity>}
           </View>
         }
       />
+      </View>
 
       {/* New conversation modal */}
       <Modal visible={modalVisible} animationType="slide" transparent onRequestClose={() => setModalVisible(false)}>
@@ -437,14 +451,12 @@ const ConversationsScreen: React.FC = () => {
                   <MaterialIcons name="arrow-back" size={22} color={theme.primary} />
                 </TouchableOpacity>
               ) : (
-                <TouchableOpacity onPress={() => setModalVisible(false)} style={S.modalBackBtn}>
-                  <MaterialIcons name="close" size={22} color={Neutral[500]} />
-                </TouchableOpacity>
+                <View style={{ width: 40 }} />
               )}
               <Text style={S.modalTitle}>
                 {groupStep === 'name' ? 'Nom du groupe' : 'Nouvelle conversation'}
               </Text>
-              <View style={{ width: 32 }} />
+              <ModalCloseButton accessibilityLabel="Fermer" onPress={() => setModalVisible(false)} />
             </View>
 
             {groupStep === 'select' ? (
@@ -675,6 +687,24 @@ const styles = (theme: any, topInset: number) => StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
   },
+  syncBadge: {
+    position: 'absolute',
+    top: Spacing.sm,
+    alignSelf: 'center',
+    zIndex: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 6,
+    paddingHorizontal: 14,
+    borderRadius: Radius.full,
+    backgroundColor: '#ffffff',
+    ...Shadow.sm,
+  },
+  syncText: {
+    marginLeft: 8,
+    fontSize: 13,
+    color: Neutral[600],
+  },
   loadingContainer: {
     flex: 1,
     alignItems: 'center',
@@ -702,7 +732,6 @@ const styles = (theme: any, topInset: number) => StyleSheet.create({
   // Modal
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.5)',
     justifyContent: 'flex-end',
   },
   modalContainer: {
@@ -721,7 +750,7 @@ const styles = (theme: any, topInset: number) => StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: Neutral[200],
   },
-  modalBackBtn: { padding: 4 },
+  modalBackBtn: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
   modalTitle: {
     fontSize: 17,
     fontWeight: '700',

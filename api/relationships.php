@@ -1,6 +1,7 @@
 <?php
 require_once 'config.php';
 require_once 'family_links.php';
+require_once 'birth_information.php';
 
 $database = new Database();
 $db = $database->getConnection();
@@ -30,27 +31,23 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'child')
     
     $childId = generateId();
     
-    // Convertir la date ISO en format MySQL si présente
-    $dateOfBirth = null;
-    if (isset($data['dateOfBirth']) && !empty($data['dateOfBirth'])) {
-        try {
-            $date = new DateTime($data['dateOfBirth']);
-            $dateOfBirth = $date->format('Y-m-d');
-        } catch (Exception $e) {
-            // Si la conversion échoue, on laisse null
-            $dateOfBirth = null;
-        }
+    try {
+        $birth = normalizeContactBirthInformation($data);
+    } catch (InvalidArgumentException $e) {
+        sendResponse(false, $e->getMessage(), null, 400);
     }
     
-    $query = "INSERT INTO children (id, contact_id, first_name, last_name, date_of_birth, gender, notes) 
-              VALUES (:id, :contact_id, :first_name, :last_name, :date_of_birth, :gender, :notes)";
+    $query = "INSERT INTO children (id, contact_id, first_name, last_name, date_of_birth, birth_year, birth_year_estimated, gender, notes)
+              VALUES (:id, :contact_id, :first_name, :last_name, :date_of_birth, :birth_year, :birth_year_estimated, :gender, :notes)";
     
     $stmt = $db->prepare($query);
     $stmt->bindParam(':id', $childId);
     $stmt->bindParam(':contact_id', $data['contactId']);
     $stmt->bindParam(':first_name', $data['firstName']);
     $stmt->bindParam(':last_name', $data['lastName']);
-    $stmt->bindParam(':date_of_birth', $dateOfBirth);
+    $stmt->bindParam(':date_of_birth', $birth['dateOfBirth']);
+    $stmt->bindParam(':birth_year', $birth['birthYear']);
+    $stmt->bindParam(':birth_year_estimated', $birth['birthYearEstimated'], PDO::PARAM_BOOL);
     $stmt->bindParam(':gender', $data['gender']);
     $stmt->bindParam(':notes', $data['notes']);
     

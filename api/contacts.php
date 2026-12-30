@@ -1,6 +1,9 @@
 <?php
 require_once 'config.php';
 require_once 'family_links.php';
+require_once 'birth_information.php';
+require_once 'contact_extras.php';
+require_once 'friend_contacts.php';
 
 $database = new Database();
 $db = $database->getConnection();
@@ -11,16 +14,63 @@ $data = json_decode(file_get_contents('php://input'), true);
 // Vérifier l'authentification pour toutes les requêtes
 $userId = verifyToken();
 
+// Propositions de complétion d'un contact relié à un compte GoodFriends (informations du profil absentes du contact)
+if (isset($_GET['action']) && $_GET['action'] === 'link-proposals') {
+    if ($method === 'GET') {
+        sendResponse(true, 'Propositions récupérées', listLinkProposals($db, $userId));
+    }
+    if ($method === 'POST') {
+        $proposalContactId = is_array($data) && isset($data['contactId']) && is_string($data['contactId']) ? $data['contactId'] : '';
+        $proposalFields = is_array($data) && isset($data['fields']) && is_array($data['fields']) ? $data['fields'] : null;
+        if ($proposalContactId === '' || $proposalFields === null) {
+            sendResponse(false, 'Contact et champs requis', null, 400);
+        }
+        sendResponse(true, 'Contact complété', ['applied' => applyLinkProposal($db, $userId, $proposalContactId, $proposalFields)]);
+    }
+    if ($method === 'DELETE') {
+        $proposalContactId = isset($_GET['contactId']) ? (string)$_GET['contactId'] : '';
+        $db->prepare('DELETE FROM contact_link_proposals WHERE contact_id = ? AND user_id = ?')->execute([$proposalContactId, $userId]);
+        sendResponse(true, 'Proposition ignorée');
+    }
+    sendResponse(false, 'Méthode non autorisée', null, 405);
+}
+
 // GET ALL - Récupérer tous les contacts
 if ($method === 'GET' && !isset($_GET['id'])) {
     
-    $query = "SELECT c.*, GROUP_CONCAT(cg.group_id) as group_ids
-              FROM contacts c
-              LEFT JOIN contact_groups cg ON c.id = cg.contact_id
-              WHERE c.user_id = :user_id
-              GROUP BY c.id
-              ORDER BY c.first_name, c.last_name";
-    
+    // Une requête par table pour tous les contacts (et non quatre par contact) : indispensable avec des milliers de contacts.
+    $fetchGrouped = function ($sql) use ($db, $userId) {
+        $stmt = $db->prepare($sql);
+        $stmt->bindParam(':user_id', $userId);
+        $stmt->execute();
+        $grouped = [];
+        while ($item = $stmt->fetch(PDO::FETCH_ASSOC)) {
+            $grouped[$item['contact_id']][] = $item;
+        }
+        return $grouped;
+    };
+    $groupIdsByContact = [];
+    foreach ($fetchGrouped(
+        "SELECT cg.contact_id, cg.group_id FROM contact_groups cg
+         JOIN contacts c ON c.id = cg.contact_id WHERE c.user_id = :user_id"
+    ) as $contactKey => $links) {
+        $groupIdsByContact[$contactKey] = array_column($links, 'group_id');
+    }
+    $childrenByContact = $fetchGrouped(
+        "SELECT ch.* FROM children ch JOIN contacts c ON c.id = ch.contact_id WHERE c.user_id = :user_id"
+    );
+    $relationshipsByContact = $fetchGrouped(
+        "SELECT r.* FROM relationships r JOIN contacts c ON c.id = r.contact_id WHERE c.user_id = :user_id"
+    );
+    $familyMembersByContact = $fetchGrouped(
+        "SELECT fm.* FROM family_members fm JOIN contacts c ON c.id = fm.contact_id WHERE c.user_id = :user_id"
+    );
+    $professionsByContact = $fetchGrouped(
+        "SELECT ps.* FROM professions_studies ps JOIN contacts c ON c.id = ps.contact_id
+         WHERE c.user_id = :user_id ORDER BY ps.year DESC"
+    );
+
+    $query = "SELECT * FROM contacts WHERE user_id = :user_id ORDER BY first_name, last_name";
     $stmt = $db->prepare($query);
     $stmt->bindParam(':user_id', $userId);
     $stmt->execute();
@@ -29,34 +79,24 @@ if ($method === 'GET' && !isset($_GET['id'])) {
     while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
         $contactId = $row['id'];
         
-        // Récupérer les enfants
-        $childQuery = "SELECT * FROM children WHERE contact_id = :contact_id";
-        $childStmt = $db->prepare($childQuery);
-        $childStmt->bindParam(':contact_id', $contactId);
-        $childStmt->execute();
+        // Enfants
         $children = array_map(function($child) {
             return [
                 'id' => $child['id'],
                 'firstName' => $child['first_name'],
                 'dateOfBirth' => $child['date_of_birth'],
+                'birthYear' => isset($child['birth_year']) ? (int)$child['birth_year'] : null,
+                'birthYearEstimated' => (bool)($child['birth_year_estimated'] ?? false),
                 'gender' => $child['gender'],
                 'notes' => $child['notes'],
                 'gifts' => $child['gifts'] ? json_decode($child['gifts'], true) : []
             ];
-        }, $childStmt->fetchAll(PDO::FETCH_ASSOC));
+        }, $childrenByContact[$contactId] ?? []);
         
-        // Récupérer les relations
-        $relQuery = "SELECT * FROM relationships WHERE contact_id = :contact_id";
-        $relStmt = $db->prepare($relQuery);
-        $relStmt->bindParam(':contact_id', $contactId);
-        $relStmt->execute();
-        $relationships = $relStmt->fetchAll(PDO::FETCH_ASSOC);
+        // Relations
+        $relationships = $relationshipsByContact[$contactId] ?? [];
         
-        // Récupérer les membres de la famille hors-Goodfriends
-        $fmQuery = "SELECT * FROM family_members WHERE contact_id = :contact_id";
-        $fmStmt = $db->prepare($fmQuery);
-        $fmStmt->bindParam(':contact_id', $contactId);
-        $fmStmt->execute();
+        // Membres de la famille hors-Goodfriends
         $familyMembers = array_map(function($fm) {
             return [
                 'id' => $fm['id'],
@@ -67,13 +107,9 @@ if ($method === 'GET' && !isset($_GET['id'])) {
                 'relationType' => $fm['relation_type'],
                 'notes' => $fm['notes']
             ];
-        }, $fmStmt->fetchAll(PDO::FETCH_ASSOC));
+        }, $familyMembersByContact[$contactId] ?? []);
         
-        // Récupérer les professions/études
-        $profQuery = "SELECT * FROM professions_studies WHERE contact_id = :contact_id ORDER BY year DESC";
-        $profStmt = $db->prepare($profQuery);
-        $profStmt->bindParam(':contact_id', $contactId);
-        $profStmt->execute();
+        // Professions/études
         $professionsStudies = array_map(function($prof) {
             return [
                 'id' => $prof['id'],
@@ -81,7 +117,7 @@ if ($method === 'GET' && !isset($_GET['id'])) {
                 'year' => $prof['year'] ? (int)$prof['year'] : null,
                 'notes' => $prof['notes']
             ];
-        }, $profStmt->fetchAll(PDO::FETCH_ASSOC));
+        }, $professionsByContact[$contactId] ?? []);
         
         $contacts[] = [
             'id' => $row['id'],
@@ -90,15 +126,18 @@ if ($method === 'GET' && !isset($_GET['id'])) {
             'email' => $row['email'],
             'phone' => $row['phone'],
             'dateOfBirth' => $row['date_of_birth'],
+            'birthYear' => isset($row['birth_year']) ? (int)$row['birth_year'] : null,
+            'birthYearEstimated' => (bool)($row['birth_year_estimated'] ?? false),
             'age' => $row['age'],
             'address' => $row['address'],
             'notes' => $row['notes'],
             'gender' => $row['gender'],
             'allergies' => $row['allergies'],
             'travels' => $row['travels'] ? json_decode($row['travels'], true) : [],
+            'contactFrequencyDays' => isset($row['contact_frequency_days']) ? (int)$row['contact_frequency_days'] : null,
             'photo' => $row['photo'],
             'goodfriendsUserId' => $row['goodfriends_user_id'],
-            'groupIds' => $row['group_ids'] ? explode(',', $row['group_ids']) : [],
+            'groupIds' => $groupIdsByContact[$contactId] ?? [],
             'children' => $children,
             'familyMembers' => $familyMembers,
             'professionsStudies' => $professionsStudies,
@@ -151,6 +190,8 @@ if ($method === 'GET' && isset($_GET['id'])) {
             'id' => $child['id'],
             'firstName' => $child['first_name'],
             'dateOfBirth' => $child['date_of_birth'],
+            'birthYear' => isset($child['birth_year']) ? (int)$child['birth_year'] : null,
+            'birthYearEstimated' => (bool)($child['birth_year_estimated'] ?? false),
             'gender' => $child['gender'],
             'notes' => $child['notes'],
             'gifts' => $child['gifts'] ? json_decode($child['gifts'], true) : []
@@ -202,12 +243,15 @@ if ($method === 'GET' && isset($_GET['id'])) {
         'email' => $row['email'],
         'phone' => $row['phone'],
         'dateOfBirth' => $row['date_of_birth'],
+        'birthYear' => isset($row['birth_year']) ? (int)$row['birth_year'] : null,
+        'birthYearEstimated' => (bool)($row['birth_year_estimated'] ?? false),
         'age' => $row['age'],
         'address' => $row['address'],
         'notes' => $row['notes'],
         'gender' => $row['gender'],
         'allergies' => $row['allergies'],
         'travels' => $row['travels'] ? json_decode($row['travels'], true) : [],
+        'contactFrequencyDays' => isset($row['contact_frequency_days']) ? (int)$row['contact_frequency_days'] : null,
         'photo' => $row['photo'],
         'goodfriendsUserId' => $row['goodfriends_user_id'],
         'groupIds' => $groupIds,
@@ -238,25 +282,26 @@ if ($method === 'POST') {
     // Utiliser l'ID du client s'il est fourni, sinon en générer un nouveau
     $contactId = isset($data['id']) && !empty($data['id']) ? $data['id'] : generateId();
     
-    // Convertir la date ISO en format MySQL si présente
-    $dateOfBirth = null;
-    if (isset($data['dateOfBirth']) && !empty($data['dateOfBirth'])) {
-        try {
-            $date = new DateTime($data['dateOfBirth']);
-            $dateOfBirth = $date->format('Y-m-d');
-        } catch (Exception $e) {
-            // Si la conversion échoue, on laisse null
-            $dateOfBirth = null;
-        }
+    try {
+        $birth = normalizeContactBirthInformation($data);
+        $children = normalizeChildrenBirthInformation($data);
+        $contactFrequency = normalizeContactFrequency($data);
+    } catch (InvalidArgumentException $e) {
+        sendResponse(false, $e->getMessage(), null, 400);
     }
+    $dateOfBirth = $birth['dateOfBirth'];
+    $birthYear = $birth['birthYear'];
+    $birthYearEstimated = $birth['birthYearEstimated'];
+    $age = $birth['age'];
     
     $travelsJson = isset($data['travels']) && is_array($data['travels']) ? json_encode($data['travels']) : null;
     $query = "INSERT INTO contacts (id, user_id, first_name, last_name, email, phone, 
-              date_of_birth, age, address, notes, photo, gender, allergies, travels) 
+              date_of_birth, birth_year, birth_year_estimated, age, address, notes, photo, gender, allergies, travels, contact_frequency_days)
               VALUES (:id, :user_id, :first_name, :last_name, :email, :phone, 
-              :date_of_birth, :age, :address, :notes, :photo, :gender, :allergies, :travels)";
+              :date_of_birth, :birth_year, :birth_year_estimated, :age, :address, :notes, :photo, :gender, :allergies, :travels, :contact_frequency)";
     
     $stmt = $db->prepare($query);
+    $stmt->bindParam(':contact_frequency', $contactFrequency['value'], PDO::PARAM_INT);
     $stmt->bindParam(':id', $contactId);
     $stmt->bindParam(':user_id', $userId);
     $stmt->bindParam(':first_name', $data['firstName']);
@@ -264,7 +309,9 @@ if ($method === 'POST') {
     $stmt->bindParam(':email', $data['email']);
     $stmt->bindParam(':phone', $data['phone']);
     $stmt->bindParam(':date_of_birth', $dateOfBirth);
-    $stmt->bindParam(':age', $data['age']);
+    $stmt->bindParam(':birth_year', $birthYear);
+    $stmt->bindParam(':birth_year_estimated', $birthYearEstimated, PDO::PARAM_BOOL);
+    $stmt->bindParam(':age', $age);
     $stmt->bindParam(':address', $data['address']);
     $stmt->bindParam(':notes', $data['notes']);
     $stmt->bindParam(':photo', $data['photo']);
@@ -294,26 +341,19 @@ if ($method === 'POST') {
         }
         
         // Ajouter les enfants
-        if (isset($data['children']) && is_array($data['children'])) {
-            foreach ($data['children'] as $child) {
+        if ($children) {
+            foreach ($children as $child) {
                 $childId = isset($child['id']) ? $child['id'] : generateId();
-                $childDateOfBirth = null;
-                if (isset($child['dateOfBirth']) && !empty($child['dateOfBirth'])) {
-                    try {
-                        $childDate = new DateTime($child['dateOfBirth']);
-                        $childDateOfBirth = $childDate->format('Y-m-d');
-                    } catch (Exception $e) {
-                        $childDateOfBirth = null;
-                    }
-                }
                 
-                $childQuery = "INSERT INTO children (id, contact_id, first_name, date_of_birth, gender, notes, gifts) 
-                              VALUES (:id, :contact_id, :first_name, :date_of_birth, :gender, :notes, :gifts)";
+                $childQuery = "INSERT INTO children (id, contact_id, first_name, date_of_birth, birth_year, birth_year_estimated, gender, notes, gifts)
+                              VALUES (:id, :contact_id, :first_name, :date_of_birth, :birth_year, :birth_year_estimated, :gender, :notes, :gifts)";
                 $childStmt = $db->prepare($childQuery);
                 $childStmt->bindParam(':id', $childId);
                 $childStmt->bindParam(':contact_id', $contactId);
                 $childStmt->bindParam(':first_name', $child['firstName']);
-                $childStmt->bindParam(':date_of_birth', $childDateOfBirth);
+                $childStmt->bindParam(':date_of_birth', $child['dateOfBirth']);
+                $childStmt->bindParam(':birth_year', $child['birthYear']);
+                $childStmt->bindParam(':birth_year_estimated', $child['birthYearEstimated'], PDO::PARAM_BOOL);
                 $childStmt->bindParam(':gender', $child['gender']);
                 $childStmt->bindParam(':notes', $child['notes']);
                 $giftsJson = isset($child['gifts']) && is_array($child['gifts']) ? json_encode($child['gifts']) : null;
@@ -379,17 +419,17 @@ if ($method === 'PUT') {
         sendResponse(false, 'Contact non trouvé', null, 404);
     }
     
-    // Convertir la date ISO en format MySQL si présente
-    $dateOfBirth = null;
-    if (isset($data['dateOfBirth']) && !empty($data['dateOfBirth'])) {
-        try {
-            $date = new DateTime($data['dateOfBirth']);
-            $dateOfBirth = $date->format('Y-m-d');
-        } catch (Exception $e) {
-            // Si la conversion échoue, on laisse null
-            $dateOfBirth = null;
-        }
+    try {
+        $birth = normalizeContactBirthInformation($data);
+        $children = normalizeChildrenBirthInformation($data);
+        $contactFrequency = normalizeContactFrequency($data);
+    } catch (InvalidArgumentException $e) {
+        sendResponse(false, $e->getMessage(), null, 400);
     }
+    $dateOfBirth = $birth['dateOfBirth'];
+    $birthYear = $birth['birthYear'];
+    $birthYearEstimated = $birth['birthYearEstimated'];
+    $age = $birth['age'];
     
     $travelsJson = isset($data['travels']) && is_array($data['travels']) ? json_encode($data['travels']) : null;
     $query = "UPDATE contacts SET 
@@ -398,6 +438,8 @@ if ($method === 'PUT') {
               email = :email,
               phone = :phone,
               date_of_birth = :date_of_birth,
+              birth_year = :birth_year,
+              birth_year_estimated = :birth_year_estimated,
               age = :age,
               address = :address,
               notes = :notes,
@@ -405,16 +447,21 @@ if ($method === 'PUT') {
               gender = :gender,
               allergies = :allergies,
               travels = :travels,
+              contact_frequency_days = IF(:frequency_sent = 1, :contact_frequency, contact_frequency_days),
               updated_at = NOW()
               WHERE id = :id";
     
     $stmt = $db->prepare($query);
+    $stmt->bindParam(':frequency_sent', $contactFrequency['provided'], PDO::PARAM_INT);
+    $stmt->bindParam(':contact_frequency', $contactFrequency['value'], PDO::PARAM_INT);
     $stmt->bindParam(':first_name', $data['firstName']);
     $stmt->bindParam(':last_name', $data['lastName']);
     $stmt->bindParam(':email', $data['email']);
     $stmt->bindParam(':phone', $data['phone']);
     $stmt->bindParam(':date_of_birth', $dateOfBirth);
-    $stmt->bindParam(':age', $data['age']);
+    $stmt->bindParam(':birth_year', $birthYear);
+    $stmt->bindParam(':birth_year_estimated', $birthYearEstimated, PDO::PARAM_BOOL);
+    $stmt->bindParam(':age', $age);
     $stmt->bindParam(':address', $data['address']);
     $stmt->bindParam(':notes', $data['notes']);
     $stmt->bindParam(':photo', $data['photo']);
@@ -455,26 +502,19 @@ if ($method === 'PUT') {
         $deleteChildStmt->bindParam(':contact_id', $contactId);
         $deleteChildStmt->execute();
         
-        if (isset($data['children']) && is_array($data['children'])) {
-            foreach ($data['children'] as $child) {
+        if ($children) {
+            foreach ($children as $child) {
                 $childId = isset($child['id']) ? $child['id'] : generateId();
-                $childDateOfBirth = null;
-                if (isset($child['dateOfBirth']) && !empty($child['dateOfBirth'])) {
-                    try {
-                        $childDate = new DateTime($child['dateOfBirth']);
-                        $childDateOfBirth = $childDate->format('Y-m-d');
-                    } catch (Exception $e) {
-                        $childDateOfBirth = null;
-                    }
-                }
                 
-                $childQuery = "INSERT INTO children (id, contact_id, first_name, date_of_birth, gender, notes, gifts) 
-                              VALUES (:id, :contact_id, :first_name, :date_of_birth, :gender, :notes, :gifts)";
+                $childQuery = "INSERT INTO children (id, contact_id, first_name, date_of_birth, birth_year, birth_year_estimated, gender, notes, gifts)
+                              VALUES (:id, :contact_id, :first_name, :date_of_birth, :birth_year, :birth_year_estimated, :gender, :notes, :gifts)";
                 $childStmt = $db->prepare($childQuery);
                 $childStmt->bindParam(':id', $childId);
                 $childStmt->bindParam(':contact_id', $contactId);
                 $childStmt->bindParam(':first_name', $child['firstName']);
-                $childStmt->bindParam(':date_of_birth', $childDateOfBirth);
+                $childStmt->bindParam(':date_of_birth', $child['dateOfBirth']);
+                $childStmt->bindParam(':birth_year', $child['birthYear']);
+                $childStmt->bindParam(':birth_year_estimated', $child['birthYearEstimated'], PDO::PARAM_BOOL);
                 $childStmt->bindParam(':gender', $child['gender']);
                 $childStmt->bindParam(':notes', $child['notes']);
                 $giftsJson = isset($child['gifts']) && is_array($child['gifts']) ? json_encode($child['gifts']) : null;

@@ -1,4 +1,4 @@
-import React, {useState, useEffect} from 'react';
+import React, {useState, useEffect, useRef} from 'react';
 import {
   View,
   Text,
@@ -7,15 +7,24 @@ import {
   StyleSheet,
   ScrollView,
   Alert,
-  Platform,
   FlatList,
 } from 'react-native';
-import DateTimePicker from '@react-native-community/datetimepicker';
+import BirthInformationInput from '../components/BirthInformationInput';
+import {createBirthDraft, getContactAgeLabel, resolveBirthInformation} from '../utils/birthInformation';
 import Modal from '../components/AppModal';
+import ModalCloseButton from '../components/ModalCloseButton';
 import {Contact, RelationType, FamilyMemberInfo} from '../types';
 import ContactService from '../services/ContactService';
 import StorageService from '../services/StorageService';
 import StorageServiceAPI from '../services/StorageServiceAPI';
+import CommonChildrenModal from '../components/CommonChildrenModal';
+import {
+  applyCommonChildren,
+  CommonChildAssignment,
+  CommonChildCandidate,
+  copyChild,
+  findCommonChildCandidates,
+} from '../utils/commonChildren';
 
 interface ManageRelationsScreenProps {
   navigation: any;
@@ -33,8 +42,7 @@ const ManageRelationsScreen: React.FC<ManageRelationsScreenProps> = ({
   // Gestion des enfants
   const [showChildModal, setShowChildModal] = useState(false);
   const [childFirstName, setChildFirstName] = useState('');
-  const [childDateOfBirth, setChildDateOfBirth] = useState<Date | undefined>(undefined);
-  const [showChildDatePicker, setShowChildDatePicker] = useState(false);
+  const [childBirthInfo, setChildBirthInfo] = useState(() => createBirthDraft());
   const [childNotes, setChildNotes] = useState('');
   
   // Gestion des relations
@@ -49,6 +57,10 @@ const ManageRelationsScreen: React.FC<ManageRelationsScreenProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [filteredContacts, setFilteredContacts] = useState<Contact[]>([]);
   const [showRelationTypePickerModal, setShowRelationTypePickerModal] = useState(false);
+  // Conjoint qui vient d'être ajouté et enfants à lui proposer (enfants en commun)
+  const [commonPrompt, setCommonPrompt] = useState<{owner: Contact; spouse: Contact; candidates: CommonChildCandidate[]} | null>(null);
+  const lastCommonPrompt = useRef(commonPrompt);
+  if (commonPrompt) lastCommonPrompt.current = commonPrompt;
 
   useEffect(() => {
     loadContact();
@@ -99,7 +111,7 @@ const ManageRelationsScreen: React.FC<ManageRelationsScreenProps> = ({
     try {
       const newChild = {
         firstName: childFirstName,
-        dateOfBirth: childDateOfBirth,
+        ...resolveBirthInformation(childBirthInfo),
         notes: childNotes,
       };
 
@@ -108,7 +120,7 @@ const ManageRelationsScreen: React.FC<ManageRelationsScreenProps> = ({
       
       setShowChildModal(false);
       setChildFirstName('');
-      setChildDateOfBirth(undefined);
+      setChildBirthInfo(createBirthDraft());
       setChildNotes('');
       
       Alert.alert('Succès', 'Enfant ajouté avec succès');
@@ -182,9 +194,33 @@ const ManageRelationsScreen: React.FC<ManageRelationsScreenProps> = ({
         await StorageService.updateContact(updatedContact);
       }
 
+      const addedSpouseId = relationMode === 'linked' && relationType === RelationType.SPOUSE ? selectedContactId : '';
       await loadContact();
       resetRelationForm();
-      Alert.alert('Succès', 'Relation ajoutée avec succès');
+      // Conjoint ajouté : demander, enfant par enfant, s'il est en commun avec lui
+      const prompt = addedSpouseId ? await buildCommonChildrenPrompt(addedSpouseId) : null;
+      Alert.alert('Succès', 'Relation ajoutée avec succès', prompt ? [{text: 'OK', onPress: () => setCommonPrompt(prompt)}] : undefined);
+    } catch (error: any) {
+      Alert.alert('Erreur', error.message);
+    }
+  };
+
+  const buildCommonChildrenPrompt = async (spouseId: string) => {
+    const contacts = await StorageService.getContacts();
+    const owner = contacts.find(c => c.id === contactId);
+    const spouse = contacts.find(c => c.id === spouseId);
+    if (!owner || !spouse) return null;
+    const candidates = findCommonChildCandidates(owner.children ?? [], owner.id, spouse);
+    return candidates.length > 0 ? {owner, spouse, candidates} : null;
+  };
+
+  const handleCommonChildren = async (selected: CommonChildCandidate[]) => {
+    setCommonPrompt(null);
+    if (selected.length === 0) return;
+    try {
+      const assignments: CommonChildAssignment[] = selected.map(c => ({targetContactId: c.targetContactId, child: copyChild(c.child)}));
+      await applyCommonChildren(assignments, await StorageService.getContacts(), saved => StorageService.updateContact(saved));
+      await loadContact();
     } catch (error: any) {
       Alert.alert('Erreur', error.message);
     }
@@ -291,13 +327,6 @@ const ManageRelationsScreen: React.FC<ManageRelationsScreenProps> = ({
     }
   };
 
-  const onChildDateChange = (event: any, selectedDate?: Date) => {
-    setShowChildDatePicker(Platform.OS === 'ios');
-    if (selectedDate) {
-      setChildDateOfBirth(selectedDate);
-    }
-  };
-
   if (!contact) {
     return (
       <View style={styles.container}>
@@ -337,7 +366,7 @@ const ManageRelationsScreen: React.FC<ManageRelationsScreenProps> = ({
           ) : (
             <>
               {contact.children.map((child, index) => {
-                let ageText = null;
+                let ageText = getContactAgeLabel(child);
                 if (child.dateOfBirth) {
                   const birthDate = new Date(child.dateOfBirth);
                   const today = new Date();
@@ -371,6 +400,9 @@ const ManageRelationsScreen: React.FC<ManageRelationsScreenProps> = ({
                         <Text style={styles.itemDetail}>
                           Né(e) le {new Date(child.dateOfBirth).toLocaleDateString('fr-FR')}
                         </Text>
+                      )}
+                      {!child.dateOfBirth && child.birthYear != null && (
+                        <Text style={styles.itemDetail}>Naissance{child.birthYearEstimated ? ' estimée' : ''} : {child.birthYear} · Sans rappel d'anniversaire</Text>
                       )}
                       {child.notes && (
                         <Text style={styles.itemNotes}>{child.notes}</Text>
@@ -455,12 +487,13 @@ const ManageRelationsScreen: React.FC<ManageRelationsScreenProps> = ({
 
       {/* Modal Ajouter un enfant */}
       <Modal
-        animationType="slide"
+        animationType="fade"
         transparent={true}
         visible={showChildModal}
         onRequestClose={() => setShowChildModal(false)}>
         <View style={styles.modalContainer}>
           <View style={styles.modalContent}>
+            <ModalCloseButton corner accessibilityLabel="Fermer" onPress={() => setShowChildModal(false)} />
             <Text style={styles.modalTitle}>Ajouter un enfant</Text>
 
             <Text style={styles.label}>Prénom *</Text>
@@ -472,27 +505,7 @@ const ManageRelationsScreen: React.FC<ManageRelationsScreenProps> = ({
               autoCapitalize="words"
             />
 
-            <Text style={styles.label}>Date de naissance</Text>
-            <TouchableOpacity
-              style={styles.dateButton}
-              onPress={() => setShowChildDatePicker(true)}>
-              <Text style={styles.dateButtonText}>
-                {childDateOfBirth
-                  ? childDateOfBirth.toLocaleDateString('fr-FR')
-                  : 'Sélectionner une date'}
-              </Text>
-            </TouchableOpacity>
-
-            {showChildDatePicker && (
-              <DateTimePicker
-                value={childDateOfBirth || new Date()}
-                mode="date"
-                display="default"
-                onChange={onChildDateChange}
-                minimumDate={new Date(1900, 0, 1)}
-                maximumDate={new Date()}
-              />
-            )}
+            <BirthInformationInput value={childBirthInfo} onChange={setChildBirthInfo} />
 
             <Text style={styles.label}>Notes</Text>
             <TextInput
@@ -522,12 +535,13 @@ const ManageRelationsScreen: React.FC<ManageRelationsScreenProps> = ({
 
       {/* Modal Ajouter une relation */}
       <Modal
-        animationType="slide"
+        animationType="fade"
         transparent={true}
         visible={showRelationModal}
         onRequestClose={() => setShowRelationModal(false)}>
         <View style={styles.modalContainer}>
           <View style={styles.modalContent}>
+            <ModalCloseButton corner accessibilityLabel="Fermer" onPress={() => setShowRelationModal(false)} />
             <Text style={styles.modalTitle}>Ajouter une relation</Text>
 
             <Text style={styles.label}>Mode d'ajout</Text>
@@ -656,12 +670,13 @@ const ManageRelationsScreen: React.FC<ManageRelationsScreenProps> = ({
 
       {/* Modal Sélectionner Type de Relation */}
       <Modal
-        animationType="slide"
+        animationType="fade"
         transparent={true}
         visible={showRelationTypePickerModal}
         onRequestClose={() => setShowRelationTypePickerModal(false)}>
         <View style={styles.modalContainer}>
           <View style={styles.modalContent}>
+            <ModalCloseButton corner accessibilityLabel="Fermer" onPress={() => setShowRelationTypePickerModal(false)} />
             <Text style={styles.modalTitle}>Type de relation</Text>
 
             {(relationMode === 'linked'
@@ -709,6 +724,15 @@ const ManageRelationsScreen: React.FC<ManageRelationsScreenProps> = ({
           </View>
         </View>
       </Modal>
+
+      <CommonChildrenModal
+        visible={!!commonPrompt}
+        ownerName={(commonPrompt ?? lastCommonPrompt.current)?.owner.firstName ?? ''}
+        spouseName={(commonPrompt ?? lastCommonPrompt.current)?.spouse.firstName ?? ''}
+        candidates={(commonPrompt ?? lastCommonPrompt.current)?.candidates ?? []}
+        onSubmit={handleCommonChildren}
+        onClose={() => setCommonPrompt(null)}
+      />
     </ScrollView>
   );
 };
@@ -807,7 +831,6 @@ const styles = StyleSheet.create({
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
   },
   modalContent: {
     backgroundColor: '#fff',
@@ -822,6 +845,7 @@ const styles = StyleSheet.create({
     fontWeight: 'bold',
     color: '#333',
     marginBottom: 20,
+    paddingHorizontal: 28,
     textAlign: 'center',
   },
   label: {

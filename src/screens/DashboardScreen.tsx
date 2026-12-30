@@ -29,12 +29,14 @@ import {getLastCallDate, invalidateCallCache} from '../services/PhoneActivitySer
 import {useTheme} from '../context/ThemeContext';
 import {Spacing, Radius, Shadow, Typography} from '../theme/designSystem';
 import {getDaysUntilBirthday} from '../utils/birthday';
+import {reminderThresholdDays, DEFAULT_RECONTACT_SETTINGS, RecontactSettings} from '../utils/recontact';
+import RecontactSettingsService from '../services/RecontactSettingsService';
 import LoadingView from '../components/LoadingView';
+import LinkProposalsHost from '../components/LinkProposalsHost';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {Linking} from 'react-native';
 
-// ─── Durée avant laquelle un contact est considéré "à recontacter" ──────────
-const REMINDER_THRESHOLD_DAYS = 14;
+// ─── Rythme de relance : réglage général (activable / désactivable) et rythme propre à chaque contact ──
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 const getNextBirthdayAge = (dateOfBirth: any): number | null => {
   if (!dateOfBirth) return null;
@@ -137,6 +139,8 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({navigation}) => {
   const [unreadCount, setUnreadCount] = useState(0);
   // Dates des derniers appels natifs (Android) — key = contact.id
   const [callLogDates, setCallLogDates] = useState<Map<string, Date>>(new Map());
+  const [recontactSettings, setRecontactSettings] = useState<RecontactSettings>(DEFAULT_RECONTACT_SETTINGS);
+  const [focusCount, setFocusCount] = useState(0);
 
   // ── Chargement données ──────────────────────────────────────────────────────
   const loadData = useCallback(async () => {
@@ -202,7 +206,10 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({navigation}) => {
       loadData();
       loadUnreadCount();
       checkFriendRequests();
+      setFocusCount(count => count + 1);
+      RecontactSettingsService.get().then(setRecontactSettings);
     });
+    RecontactSettingsService.get().then(setRecontactSettings);
 
     // Charger les dates d'appels après le premier chargement des contacts
     const unsubAfterLoad = navigation.addListener('focus', () => {
@@ -282,12 +289,15 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({navigation}) => {
 
   const reminders = useMemo(() => {
     return contacts
-      .filter(c => daysSince(bestContactDate(c, callLogDates)) >= REMINDER_THRESHOLD_DAYS)
+      .filter(c => {
+        const threshold = reminderThresholdDays(c, recontactSettings);
+        return threshold !== null && daysSince(bestContactDate(c, callLogDates)) >= threshold;
+      })
       .sort((a, b) =>
         daysSince(bestContactDate(b, callLogDates)) - daysSince(bestContactDate(a, callLogDates)),
       )
       .slice(0, 10);
-  }, [contacts, callLogDates]);
+  }, [contacts, callLogDates, recontactSettings]);
 
   const greeting = useMemo(() => {
     const h = new Date().getHours();
@@ -321,6 +331,7 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({navigation}) => {
         style={[s.birthdayCard, {width: birthdayCardWidth}, isToday && s.birthdayCardToday]}
         onPress={() => item.contactId && openContact(item.contactId)}
         activeOpacity={0.8}>
+        {isToday && <View pointerEvents="none" style={s.birthdayCardTint} />}
         <View style={s.birthdayAvatarWrapper}>
           {item.photo ? (
             <View style={{width: 60, height: 60, borderRadius: 30, overflow: 'hidden'}}>
@@ -555,6 +566,9 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({navigation}) => {
         activeOpacity={0.9}>
         <MaterialIcons name="person-add" size={24} color="#fff" />
       </TouchableOpacity>
+
+      {/* Contacts reliés à un compte GoodFriends : propositions de compléter la fiche avec son profil */}
+      <LinkProposalsHost checkSignal={focusCount} onApplied={loadData} />
     </View>
   );
 };
@@ -676,9 +690,13 @@ const createStyles = (theme: any, topInset: number) =>
       ...Shadow.sm,
     },
     birthdayCardToday: {
-      backgroundColor: theme.primary + '12',
       borderWidth: 1.5,
       borderColor: theme.primary + '40',
+    },
+    birthdayCardTint: {
+      ...StyleSheet.absoluteFillObject,
+      borderRadius: Radius.xl,
+      backgroundColor: theme.primary + '12',
     },
     allBirthdaysBtn: {
       flexDirection: 'row',

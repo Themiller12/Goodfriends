@@ -18,6 +18,8 @@ class MainApplication : Application(), ReactApplication {
           // add(MyReactNativePackage())
           add(AutofillPackage())
           add(AudioPackage())
+          add(SharePackage())
+          add(BiometricPackage())
         },
     )
   }

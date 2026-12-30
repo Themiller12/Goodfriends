@@ -9,6 +9,8 @@ const API_CONFIG = {
     PRIVACY: '/privacy.php',
     ONLINE_STATUS: '/online_status.php',
     GROUP_CHATS: '/group_chats.php',
+    CONTACT_NOTES: '/contact_notes.php',
+    CONTACT_GIFTS: '/contact_gifts.php',
   },
   TIMEOUT: 10000, // 10 secondes
 };

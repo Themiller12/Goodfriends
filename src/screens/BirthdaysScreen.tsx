@@ -13,13 +13,14 @@ import {
   Dimensions,
 } from 'react-native';
 import Modal from '../components/AppModal';
+import ModalCloseButton from '../components/ModalCloseButton';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import ScreenHeader from '../components/ScreenHeader';
 import LoadingView from '../components/LoadingView';
 import {useTheme} from '../context/ThemeContext';
-import {Neutral, Spacing, Radius, Shadow, Typography, Semantic} from '../theme/designSystem';
+import {Neutral, Spacing, Radius, Shadow, Typography} from '../theme/designSystem';
 import StorageService from '../services/StorageService';
-import {buildBirthdayCalendarUrl} from '../utils/birthday';
+import {buildBirthdayCalendarUrl, parseBirthDate} from '../utils/birthday';
 import {Child} from '../types';
 
 interface BirthdayItem {
@@ -143,8 +144,8 @@ const BirthdaysScreen: React.FC<BirthdaysScreenProps> = ({navigation}) => {
 
       // Ajouter les contacts avec date de naissance
       contacts.forEach(contact => {
-        if (contact.dateOfBirth) {
-          const dob = new Date(contact.dateOfBirth);
+        const dob = parseBirthDate(contact.dateOfBirth);
+        if (dob) {
           birthdayList.push({
             id: contact.id,
             name: `${contact.firstName} ${contact.lastName}`,
@@ -327,7 +328,7 @@ const BirthdaysScreen: React.FC<BirthdaysScreenProps> = ({navigation}) => {
           <TouchableOpacity
             style={styles(theme).calendarButton}
             onPress={() => handleAddToCalendar(item)}>
-            <MaterialIcons name="event" size={20} color={theme.primary} />
+            <MaterialIcons name="event" size={20} color="#FFF" />
           </TouchableOpacity>
           
           {isToday && (
@@ -401,6 +402,7 @@ const BirthdaysScreen: React.FC<BirthdaysScreenProps> = ({navigation}) => {
         onRequestClose={() => setMessageModalVisible(false)}>
         <View style={styles(theme).modalOverlay}>
           <View style={styles(theme).modalContainer}>
+            <ModalCloseButton corner accessibilityLabel="Fermer" onPress={() => setMessageModalVisible(false)} />
             <Text style={styles(theme).modalTitle}>
               Souhaiter un bon anniversaire à {selectedBirthday?.name}
             </Text>
@@ -599,7 +601,7 @@ const styles = (theme: any) => StyleSheet.create({
     gap: 8,
   },
   calendarButton: {
-    backgroundColor: Semantic.success,
+    backgroundColor: theme.primary,
     width: 38,
     height: 38,
     borderRadius: 19,
@@ -646,7 +648,6 @@ const styles = (theme: any) => StyleSheet.create({
   },
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.50)',
     justifyContent: 'flex-end',
   },
   modalContainer: {
@@ -660,6 +661,7 @@ const styles = (theme: any) => StyleSheet.create({
     ...Typography.titleMd,
     color: Neutral[900],
     marginBottom: Spacing.xl,
+    paddingHorizontal: 28,
     textAlign: 'center',
   },
   modalLabel: {

@@ -1,7 +1,8 @@
 import ApiClient from './ApiClient';
 import API_CONFIG from '../config/api';
-import {Contact, ContactGroup} from '../types';
+import {Child, Contact, ContactGroup} from '../types';
 import CacheService from './CacheService';
+import {serializeBirthDate} from '../utils/birthInformation';
 
 interface ApiResponse<T> {
   success: boolean;
@@ -91,10 +92,14 @@ class StorageServiceAPI {
 
   async addContact(contact: Contact): Promise<void> {
     try {
-      await ApiClient.post<ApiResponse<{id: string}>>(
+      const response = await ApiClient.post<ApiResponse<{id: string}>>(
         API_CONFIG.ENDPOINTS.CONTACTS,
-        contact
+        {...contact, dateOfBirth: serializeBirthDate(contact.dateOfBirth),
+          children: contact.children.map(child => ({...child, dateOfBirth: serializeBirthDate(child.dateOfBirth)}))}
       );
+      if (!response.success) throw new Error(response.message || 'Impossible de créer le contact');
+      const cached = await CacheService.getCachedContacts();
+      if (cached) await CacheService.cacheContacts([...cached.filter(c => c.id !== contact.id), contact]);
       // Invalider le cache pour forcer un rechargement
       await CacheService.invalidateCache('contacts');
     } catch (error) {
@@ -105,10 +110,14 @@ class StorageServiceAPI {
 
   async updateContact(contact: Contact): Promise<void> {
     try {
-      await ApiClient.put<ApiResponse<any>>(
+      const response = await ApiClient.put<ApiResponse<any>>(
         API_CONFIG.ENDPOINTS.CONTACTS,
-        contact
+        {...contact, dateOfBirth: serializeBirthDate(contact.dateOfBirth),
+          children: contact.children.map(child => ({...child, dateOfBirth: serializeBirthDate(child.dateOfBirth)}))}
       );
+      if (!response.success) throw new Error(response.message || 'Impossible de modifier le contact');
+      const cached = await CacheService.getCachedContacts();
+      if (cached) await CacheService.cacheContacts(cached.map(c => c.id === contact.id ? contact : c));
       // Invalider le cache pour forcer un rechargement
       await CacheService.invalidateCache('contacts');
     } catch (error) {
@@ -252,15 +261,18 @@ class StorageServiceAPI {
 
   // RELATIONSHIPS
   
-  async addChild(contactId: string, child: any): Promise<void> {
+  async addChild(contactId: string, child: Omit<Child, 'id'>): Promise<void> {
     try {
-      await ApiClient.post<ApiResponse<{id: string}>>(
+      const response = await ApiClient.post<ApiResponse<{id: string}>>(
         `${API_CONFIG.ENDPOINTS.RELATIONSHIPS}?action=child`,
         {
           contactId,
-          ...child
+          ...child,
+          dateOfBirth: serializeBirthDate(child.dateOfBirth),
         }
       );
+      if (!response.success) throw new Error(response.message || "Impossible d'ajouter l'enfant");
+      await CacheService.invalidateCache('contacts');
     } catch (error) {
       console.error('Error adding child:', error);
       throw error;

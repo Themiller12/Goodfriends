@@ -1,6 +1,7 @@
-import {Contact, ContactGroup, RelationType} from '../types';
+import {Child, Contact, ContactGroup, RelationType} from '../types';
 import StorageService from './StorageService';
 import StorageServiceAPI from './StorageServiceAPI';
+import {getContactAge, getContactAgeLabel} from '../utils/birthInformation';
 
 class ContactService {
   // Générer un ID unique
@@ -74,9 +75,9 @@ class ContactService {
       email: contactData.email,
       phone: contactData.phone,
       dateOfBirth: contactData.dateOfBirth,
-      age: contactData.dateOfBirth
-        ? this.calculateAge(contactData.dateOfBirth)
-        : contactData.age,
+      birthYear: contactData.dateOfBirth ? undefined : contactData.birthYear,
+      birthYearEstimated: contactData.dateOfBirth ? undefined : contactData.birthYearEstimated,
+      age: getContactAge(contactData) ?? undefined,
       photo: contactData.photo,
       notes: contactData.notes,
       relationships: [],
@@ -108,7 +109,7 @@ class ContactService {
   // Ajouter un enfant à un contact
   async addChild(
     contactId: string,
-    childData: { firstName: string; dateOfBirth?: Date; notes?: string }
+    childData: Omit<Child, 'id'>
   ): Promise<void> {
     // Utiliser l'API pour créer l'enfant
     await StorageServiceAPI.addChild(contactId, childData);
@@ -155,20 +156,19 @@ class ContactService {
       return 'Contact non trouvé';
     }
 
-    const age = contact.age ||
-      (contact.dateOfBirth ? this.calculateAge(contact.dateOfBirth) : null);
+    const ageLabel = getContactAgeLabel(contact);
     
     let summary = `${contact.firstName} ${contact.lastName}`;
     
-    if (age) {
-      summary += ` a ${age} ans`;
+    if (ageLabel) {
+      summary += ` a ${ageLabel}`;
     }
 
     // Afficher les enfants (non-contacts) avec âge
     if (contact.children && contact.children.length > 0) {
       summary += ` et ${contact.children.length} enfant${contact.children.length > 1 ? 's' : ''}`;
       const childNames = contact.children.map(c => {
-        const childAge = c.dateOfBirth ? this.calculateDetailedAge(c.dateOfBirth) : null;
+        const childAge = c.dateOfBirth ? this.calculateDetailedAge(c.dateOfBirth) : getContactAgeLabel(c);
         return childAge !== null ? `${c.firstName} (${childAge})` : c.firstName;
       }).join(' et ');
       summary += ` : ${childNames}`;
@@ -187,7 +187,7 @@ class ContactService {
         summary += ` (et ${childContacts.length} autre${childContacts.length > 1 ? 's' : ''})`;
       }
       const childNames = childContacts.map(c => {
-        const childAge = c!.dateOfBirth ? this.calculateDetailedAge(c!.dateOfBirth) : (c!.age ? `${c!.age} ans` : null);
+        const childAge = c!.dateOfBirth ? this.calculateDetailedAge(c!.dateOfBirth) : getContactAgeLabel(c!);
         return childAge !== null ? `${c!.firstName} (${childAge})` : c!.firstName;
       }).join(' et ');
       summary += ` : ${childNames}`;

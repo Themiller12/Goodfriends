@@ -69,7 +69,7 @@ class GroupChatService {
       const group = all.find(g => g.id === id) ?? null;
       if (!group) return null;
 
-      // Essayer de charger les messages via API
+      // Essayer de charger les derniers messages via API
       try {
         const msgRes = await ApiClient.get<any>(`${EP}?action=messages&id=${id}`);
         if (msgRes.success && Array.isArray(msgRes.data)) {
@@ -89,6 +89,18 @@ class GroupChatService {
       const cache = await this.readCache();
       return cache.find(g => g.id === id) ?? null;
     }
+  }
+
+  // Page de messages plus anciens que le curseur (createdAt + id du plus ancien message déjà chargé).
+  // Une page de GROUP_MESSAGES_PAGE_SIZE messages signifie qu'il peut en rester d'autres.
+  async getMessagesPage(id: string, before: string, beforeId: string): Promise<GroupMessage[]> {
+    const url = `${EP}?action=messages&id=${encodeURIComponent(id)}&before=${encodeURIComponent(before)}`
+      + `&beforeId=${encodeURIComponent(beforeId)}`;
+    const res = await ApiClient.get<any>(url);
+    if (!res.success || !Array.isArray(res.data)) {
+      throw new Error(res.message || 'Messages indisponibles');
+    }
+    return this.resolveReplies(await this.decryptMessages(res.data.map(this.mapMessage)));
   }
 
   // â”€â”€ Ã©criture â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -120,9 +132,8 @@ class GroupChatService {
   }
 
   async update(id: string, patch: Partial<Pick<GroupChat, 'name' | 'members'>>): Promise<void> {
-    try {
-      await ApiClient.put<any>(EP, { id, ...patch });
-    } catch { /* API non disponible */ }
+    const response = await ApiClient.put<{success: boolean; message?: string}>(EP, { id, ...patch });
+    if (!response.success) throw new Error(response.message || 'Modification du groupe impossible');
     const cache = await this.readCache();
     const idx = cache.findIndex(g => g.id === id);
     if (idx !== -1) {
@@ -132,9 +143,8 @@ class GroupChatService {
   }
 
   async delete(id: string): Promise<void> {
-    try {
-      await ApiClient.delete<any>(`${EP}?id=${id}`);
-    } catch { /* API non disponible */ }
+    const response = await ApiClient.delete<{success: boolean; message?: string}>(`${EP}?id=${encodeURIComponent(id)}`);
+    if (!response.success) throw new Error(response.message || 'Suppression du groupe impossible');
     const cache = await this.readCache();
     await this.writeCache(cache.filter(g => g.id !== id));
   }
@@ -316,6 +326,7 @@ class GroupChatService {
   private mapGroup(raw: any): GroupChat {
     return {
       id: raw.id,
+      createdBy: raw.createdBy ?? raw.created_by,
       name: raw.name,
       members: (raw.members ?? []).map((m: any): GroupMember => ({
         userId: m.userId ?? '',

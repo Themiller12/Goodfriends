@@ -20,9 +20,10 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Text, ActivityIndicator } from 'react-native-paper';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import Modal from '../components/AppModal';
+import ModalCloseButton from '../components/ModalCloseButton';
 import ZoomableView from '../components/ZoomableView';
 import { Neutral } from '../theme/designSystem';
-import { useNavigation, useRoute, RouteProp } from '@react-navigation/native';
+import { useNavigation, useRoute, useFocusEffect, RouteProp } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { KeyboardAvoidingView, KeyboardEvents } from 'react-native-keyboard-controller';
 import { launchImageLibrary, launchCamera } from 'react-native-image-picker';
@@ -39,19 +40,13 @@ import { LinkedText, LinkPreviewCard } from '../components/LinkedText';
 import { ensureCameraPermission, alertPickerError } from '../utils/cameraPermission';
 import StorageService from '../services/StorageService';
 import OnlineStatusService from '../services/OnlineStatusService';
-import ApiClient from '../services/ApiClient';
-import API_CONFIG from '../config/api';
 import AuthImage from '../components/AuthImage';
-
-const REACTIONS = [
-  { key: 'love',    emoji: '❤️' },
-  { key: 'like',    emoji: '👍' },
-  { key: 'wow',     emoji: '😮' },
-  { key: 'haha',    emoji: '😂' },
-  { key: 'dislike', emoji: '👎' },
-  { key: 'angry',   emoji: '😡' },
-];
-const REACTION_EMOJI: Record<string, string> = Object.fromEntries(REACTIONS.map(r => [r.key, r.emoji]));
+import MessageContextMenu from '../components/MessageContextMenu';
+import MessageActionsService, {messageContent} from '../services/MessageActionsService';
+import QuickReactionService from '../services/QuickReactionService';
+import MessageFocusService from '../services/MessageFocusService';
+import { REACTIONS, REACTION_EMOJI, DEFAULT_QUICK_REACTION } from '../utils/reactions';
+import { DM_MESSAGES_PAGE_SIZE } from '../utils/messagePaging';
 
 const CACHE_SIZE = 50;
 
@@ -159,7 +154,6 @@ const ChatScreen: React.FC = () => {
   const [networkError, setNetworkError] = useState(false);
   const [isOtherUserOnline, setIsOtherUserOnline] = useState(false);
   const [reactionPickerPos, setReactionPickerPos] = useState(300);
-  const [listReady, setListReady] = useState(false);
   const [isMutual, setIsMutual] = useState(true);
   const [localContactId, setLocalContactId] = useState<string | null>(null);
   const [recording, setRecording] = useState(false);
@@ -177,11 +171,21 @@ const ChatScreen: React.FC = () => {
   const currentUserIdRef = useRef('');
   const lastMessageIdRef = useRef('');
   const suppressScrollRef = useRef(false);
-  const initialScrollDoneRef = useRef(false);
-  const scrollReadyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastFriendCheckRef = useRef(0);
   // Double-tap detection: { id, time }
   const lastTapRef = useRef<{ id: string; time: number } | null>(null);
+  const quickReactionRef = useRef(DEFAULT_QUICK_REACTION);
+  // Valeurs courantes lisibles depuis les boucles asynchrones (chargement de pages, saut vers un message)
+  const messagesRef = useRef<Message[]>([]);
+  const allMessagesRef = useRef<Message[]>([]);
+  const hasMoreRef = useRef(false);
+  const loadingMoreRef = useRef(false);
+  const startReachedRef = useRef(false);
+  const scrollRetryRef = useRef(0);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  messagesRef.current = messages;
+  allMessagesRef.current = allMessages;
+  hasMoreRef.current = hasMore;
 
   // Defer scrollToEnd until keyboard animation completes to avoid jank
   const kbAnimatingRef = useRef(false);
@@ -190,14 +194,13 @@ const ChatScreen: React.FC = () => {
     if (kbAnimatingRef.current) {
       pendingScrollRef.current = true;
     } else {
-      flatListRef.current?.scrollToEnd({ animated });
+      flatListRef.current?.scrollToOffset({ offset: 0, animated });
     }
   }, []);
 
   const cacheKey = `@messages_${otherUserId}`;
 
   useEffect(() => {
-    setListReady(false);
     setServerLoaded(false);
     setLocalContactId(null);
     StorageService.getContacts().then(contacts => {
@@ -222,7 +225,6 @@ const ChatScreen: React.FC = () => {
       markRead();
       if (pollingRef.current) clearInterval(pollingRef.current);
       if (onlinePollingRef.current) clearInterval(onlinePollingRef.current);
-      if (scrollReadyTimerRef.current) clearTimeout(scrollReadyTimerRef.current);
     };
   }, [otherUserId]);
 
@@ -232,7 +234,7 @@ const ChatScreen: React.FC = () => {
       kbAnimatingRef.current = false;
       pendingScrollRef.current = false;
       // Toujours scroller en bas quand le clavier est ouvert
-      flatListRef.current?.scrollToEnd({ animated: false });
+      flatListRef.current?.scrollToOffset({ offset: 0, animated: false });
     });
     const willHide = KeyboardEvents.addListener('keyboardWillHide', () => { kbAnimatingRef.current = true; });
     const didHide  = KeyboardEvents.addListener('keyboardDidHide',  () => { kbAnimatingRef.current = false; });
@@ -274,14 +276,6 @@ const ChatScreen: React.FC = () => {
     return () => clearInterval(timer);
   }, [recording]);
 
-  // Scroll to end as soon as the list becomes visible (listReady: false → true)
-  // Calling scrollToEnd while opacity=0 is a no-op on Android, so we do it here.
-  useEffect(() => {
-    if (listReady) {
-      flatListRef.current?.scrollToEnd({ animated: false });
-    }
-  }, [listReady]);
-
   const loadCurrentUser = async () => {
     try {
       const user = await AuthService.getCurrentUser();
@@ -315,7 +309,6 @@ const ChatScreen: React.FC = () => {
           lastMessageIdRef.current = parsed[parsed.length - 1]?.id ?? '';
           setLoading(false);
           cacheShown = true;
-          // onContentSizeChange se chargera du scroll + reveal une fois le layout complet
         } else {
           console.log('[SCROLL] no cache, showing spinner');
           setLoading(true);
@@ -330,7 +323,7 @@ const ChatScreen: React.FC = () => {
       const data = await MessageService.getConversation(otherUserId);
       setNetworkError(false);
       setServerLoaded(true);
-      setHasMore(data.length >= 100);
+      setHasMore(!startReachedRef.current && data.length >= DM_MESSAGES_PAGE_SIZE);
 
       // Messages reçus pendant que la conversation est ouverte : les marquer comme lus
       if (data.some(m => m.receiverId === currentUserIdRef.current && !m.isRead)) {
@@ -353,7 +346,6 @@ const ChatScreen: React.FC = () => {
 
           const anchorIdx = data.findIndex(m => m.id === lastId);
           const newOnes = anchorIdx >= 0 ? data.slice(anchorIdx + 1) : [];
-          console.log(`[SCROLL] API: anchorIdx=${anchorIdx}, newOnes=${newOnes.length}, listReady=${listReady}`);
 
           // Supprimer les messages optimistes remplacés par leur vrai équivalent serveur
           // (évite les doublons quand le poll arrive avant le callback de sendMessage)
@@ -394,17 +386,14 @@ const ChatScreen: React.FC = () => {
           return updated;
         });
       } else {
-        // Pas de cache — première ouverture : afficher les données API avec scroll initial
+        // Pas de cache : la liste inversée affiche directement les derniers messages.
         const toCache = data.slice(-CACHE_SIZE);
         setMessages(toCache);
         lastMessageIdRef.current = toCache[toCache.length - 1]?.id ?? '';
         saveCache(toCache);
-        // onContentSizeChange se chargera du scroll + reveal une fois le layout complet
       }
     } catch {
       setNetworkError(true);
-      // Si l'API échoue mais qu'on a le cache, on reste visible
-      if (!cacheShown) setListReady(true);
     } finally {
       if (!silent) setLoading(false);
     }
@@ -416,16 +405,26 @@ const ChatScreen: React.FC = () => {
     AsyncStorage.setItem(cacheKey, JSON.stringify(stable.slice(-CACHE_SIZE))).catch(() => {});
   };
 
-  const loadOlderMessages = async () => {
-    if (loadingMore || !hasMore || !messages.length) return;
+  // Charge la page précédente ; retourne les messages ajoutés, ou null si rien n'a pu être chargé
+  const loadOlderMessages = async (): Promise<Message[] | null> => {
+    const oldest = messagesRef.current.find(m => !m.id.startsWith('tmp-'));
+    if (loadingMoreRef.current || !hasMoreRef.current || !oldest) return null;
+    loadingMoreRef.current = true;
     setLoadingMore(true);
     suppressScrollRef.current = true;
     try {
-      const older = await MessageService.getConversation(otherUserId, messages[0].createdAt);
+      const older = await MessageService.getConversation(otherUserId, oldest.createdAt, oldest.id);
+      messagesRef.current = [...older, ...messagesRef.current];
       setMessages(prev => [...older, ...prev]);
-      setHasMore(older.length >= 100);
-    } catch {}
-    finally {
+      const more = older.length >= DM_MESSAGES_PAGE_SIZE;
+      startReachedRef.current = !more;
+      hasMoreRef.current = more;
+      setHasMore(more);
+      return older;
+    } catch {
+      return null;
+    } finally {
+      loadingMoreRef.current = false;
       setLoadingMore(false);
       setTimeout(() => { suppressScrollRef.current = false; }, 300);
     }
@@ -773,19 +772,14 @@ const ChatScreen: React.FC = () => {
 
   const handleSaveImage = async () => {
     if (!lightboxUri) return;
+    const message = allMessages.find(m => m.photoUrl === lightboxUri);
+    if (!message) {
+      Alert.alert('Erreur', 'Photo indisponible');
+      return;
+    }
     try {
-      // Les photos du serveur sont privées : on demande un lien signé valable 2 minutes
-      let url = lightboxUri;
-      const photoId = /[?&]id=([A-Za-z0-9]+)/.exec(lightboxUri)?.[1];
-      if (lightboxUri.startsWith(API_CONFIG.BASE_URL) && photoId) {
-        const res = await ApiClient.get<any>(`/messages.php?action=photo-link&id=${photoId}`);
-        url = res?.data?.url;
-      }
-      if (Platform.OS === 'ios') {
-        await Share.share({ url, message: '' });
-      } else {
-        await Linking.openURL(url);
-      }
+      await MessageActionsService.savePhoto(messageContent(message));
+      Alert.alert('Photo enregistrée', 'La photo est disponible dans votre galerie.');
     } catch {
       Alert.alert('Erreur', "Impossible d'enregistrer l'image");
     }
@@ -819,18 +813,46 @@ const ChatScreen: React.FC = () => {
     const last = lastTapRef.current;
     if (last && last.id === item.id && now - last.time < 300) {
       lastTapRef.current = null;
-      handleReact(item.id, 'like');
+      handleReact(item.id, quickReactionRef.current);
     } else {
       lastTapRef.current = { id: item.id, time: now };
     }
   };
 
-  const scrollToMessage = (messageId: string) => {
-    const index = allMessages.findIndex(m => m.id === messageId);
-    if (index !== -1) {
-      flatListRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.5 });
+  // Fait défiler jusqu'au message (chargé s'il est plus ancien que ce qui est affiché) et le met brièvement en évidence
+  const scrollToMessage = async (messageId: string, highlight = false) => {
+    if (!messagesRef.current.some(m => m.id === messageId)) {
+      let pages = 0;
+      while (hasMoreRef.current && pages++ < 100) {
+        const older = await loadOlderMessages();
+        if (!older || older.some(m => m.id === messageId)) break;
+      }
     }
+    // Laisse la liste afficher les messages ajoutés avant de défiler
+    setTimeout(() => {
+      const index = [...allMessagesRef.current].reverse().findIndex(m => m.id === messageId);
+      if (index === -1) {
+        if (highlight) Alert.alert('Message introuvable', "Ce message n'a pas pu être retrouvé dans la conversation.");
+        return;
+      }
+      scrollRetryRef.current = 0;
+      suppressScrollRef.current = true;
+      flatListRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.5 });
+      setTimeout(() => { suppressScrollRef.current = false; }, 1000);
+      if (highlight) {
+        setHighlightedId(messageId);
+        setTimeout(() => setHighlightedId(current => (current === messageId ? null : current)), 2000);
+      }
+    }, 150);
   };
+
+  useFocusEffect(useCallback(() => {
+    // La réaction rapide a pu être modifiée dans les options ; une recherche a pu demander un message précis
+    QuickReactionService.get({ scope: 'dm', targetId: otherUserId }).then(value => { quickReactionRef.current = value; });
+    const request = MessageFocusService.consume('dm', otherUserId);
+    if (request) scrollToMessage(request.messageId, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [otherUserId]));
 
   const aggregateReactions = (reactions: MessageReaction[]) => {
     const map = new Map<string, { count: number; myReaction: boolean }>();
@@ -862,7 +884,7 @@ const ChatScreen: React.FC = () => {
     const aggregated = aggregateReactions(item.reactions ?? []);
 
     return (
-      <View style={[s.msgWrapper, isMe ? s.msgWrapperMe : s.msgWrapperOther]}>
+      <View style={[s.msgWrapper, isMe ? s.msgWrapperMe : s.msgWrapperOther, highlightedId === item.id && { backgroundColor: theme.primary + '22' }]}>
         <SwipeableMessage onSwipeRight={() => setReplyingTo(item)}>
           <TouchableOpacity
             activeOpacity={0.9}
@@ -992,6 +1014,13 @@ const ChatScreen: React.FC = () => {
           </Text>
           {isOtherUserOnline && <RNText style={s.headerOnline}>● En ligne</RNText>}
         </TouchableOpacity>
+        <TouchableOpacity accessibilityLabel="Options de la conversation" style={s.backBtn}
+          onPress={() => navigation.navigate('ConversationOptions', {
+            scope: 'dm', targetId: otherUserId,
+            title: formatUserName(otherUserFirstName, otherUserLastName, otherUserEmail),
+          })}>
+          <MaterialIcons name="more-vert" size={24} color="#FFF" />
+        </TouchableOpacity>
       </View>
 
       {/* Content area — keyboard handled by KeyboardAvoidingView */}
@@ -1002,26 +1031,22 @@ const ChatScreen: React.FC = () => {
 
         <FlatList
           ref={flatListRef}
-          data={allMessages}
+          keyboardShouldPersistTaps="handled"
+          inverted
+          data={[...allMessages].reverse()}
           renderItem={renderMessage}
           keyExtractor={item => item.id}
           contentContainerStyle={[s.messagesList, { paddingBottom: 8 }]}
-          style={{ opacity: listReady ? 1 : 0 }}
           maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
-          onContentSizeChange={(_w, _h) => {
-            if (!listReady) {
-              // Ne pas scroller ici (liste invisible, scrollToEnd ignoré par Android)
-              // Juste déclencher setListReady après stabilisation
-              if (scrollReadyTimerRef.current) clearTimeout(scrollReadyTimerRef.current);
-              scrollReadyTimerRef.current = setTimeout(() => {
-                setListReady(true);
-              }, 150);
-            }
-          }}
+          extraData={highlightedId}
           onScrollToIndexFailed={info => {
             flatListRef.current?.scrollToOffset({ offset: info.averageItemLength * info.index, animated: true });
+            // L'élément visé n'était pas encore affiché : nouvelle tentative une fois la zone rendue
+            if (scrollRetryRef.current++ < 3) {
+              setTimeout(() => flatListRef.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0.5 }), 350);
+            }
           }}
-          ListHeaderComponent={hasMore ? (
+          ListFooterComponent={hasMore ? (
             <TouchableOpacity style={s.loadMoreBtn} onPress={loadOlderMessages} disabled={loadingMore} activeOpacity={0.7}>
               {loadingMore
                 ? <ActivityIndicator size="small" color={theme.primary} />
@@ -1136,42 +1161,34 @@ const ChatScreen: React.FC = () => {
       </KeyboardAvoidingView>
 
       {/* Lightbox */}
-      <Modal visible={lightboxUri !== null} transparent animationType="fade" onRequestClose={() => setLightboxUri(null)}>
+      <Modal visible={lightboxUri !== null} animationType="fade" backdropColor="rgba(0,0,0,0.92)" onRequestClose={() => setLightboxUri(null)}>
         <View style={s.lightboxOverlay}>
           {lightboxUri && (
             <ZoomableView onSingleTap={() => setLightboxUri(null)}>
               <AuthImage uri={lightboxUri} style={s.lightboxImage} resizeMode="contain" />
             </ZoomableView>
           )}
-          <TouchableOpacity style={s.lightboxClose} onPress={() => setLightboxUri(null)}>
-            <MaterialIcons name="close" size={22} color="#FFF" />
-          </TouchableOpacity>
+          <ModalCloseButton style={s.lightboxClose} accessibilityLabel="Fermer l'image" onPress={() => setLightboxUri(null)} />
           <TouchableOpacity style={s.lightboxDownload} onPress={handleSaveImage}>
             <MaterialIcons name="file-download" size={26} color="#FFF" />
           </TouchableOpacity>
         </View>
       </Modal>
 
-      {/* Reaction picker */}
-      <Modal visible={reactionPickerMsg !== null} transparent animationType="fade" onRequestClose={() => setReactionPickerMsg(null)}>
-        <TouchableOpacity style={s.reactionOverlay} activeOpacity={1} onPress={() => setReactionPickerMsg(null)}>
-          <TouchableOpacity
-            activeOpacity={1}
-            onPress={() => {}}
-            style={[s.reactionPicker, { top: Math.max(60, reactionPickerPos - 70) }]}>
-            {REACTIONS.map(r => {
+      <MessageContextMenu content={reactionPickerMsg ? messageContent(reactionPickerMsg) : null}
+        position={reactionPickerPos} onClose={() => setReactionPickerMsg(null)}
+        onReply={() => setReplyingTo(reactionPickerMsg)}
+        reactions={REACTIONS.map(r => {
               const isActive = reactionPickerMsg?.reactions?.find(rx => rx.userId === currentUserId)?.emoji === r.key;
               return (
                 <TouchableOpacity key={r.key}
                   style={[s.reactionPickerBtn, isActive && { backgroundColor: Neutral[100], borderWidth: 2, borderColor: theme.primary }]}
-                  onPress={() => handleReact(reactionPickerMsg!.id, r.key)}>
-                  <RNText style={[s.reactionPickerEmoji, isActive && { transform: [{ scale: 1.2 }] }]}>{r.emoji}</RNText>
+                  onPress={() => reactionPickerMsg && handleReact(reactionPickerMsg.id, r.key)}>
+                  <RNText numberOfLines={1} adjustsFontSizeToFit
+                    style={[s.reactionPickerEmoji, isActive && { transform: [{ scale: 1.2 }] }]}>{r.emoji}</RNText>
                 </TouchableOpacity>
               );
-            })}
-          </TouchableOpacity>
-        </TouchableOpacity>
-      </Modal>
+            })} />
     </View>
   );
 };
@@ -1448,47 +1465,22 @@ const styles = (theme: any) => StyleSheet.create({
   emptySubtext: { fontSize: 14, color: Neutral[500] },
   lightboxOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.92)',
     justifyContent: 'center',
     alignItems: 'center',
   },
   lightboxImage: { width: W, height: H * 0.85 },
-  lightboxClose: {
-    position: 'absolute', top: 48, right: 16,
-    width: 40, height: 40, borderRadius: 20,
-    backgroundColor: 'rgba(0,0,0,0.5)',
-    justifyContent: 'center', alignItems: 'center',
-  },
+  lightboxClose: { position: 'absolute', top: 48, right: 16 },
   lightboxDownload: {
     position: 'absolute', bottom: 48, right: 16,
     width: 48, height: 48, borderRadius: 24,
     backgroundColor: 'rgba(255,255,255,0.2)',
     justifyContent: 'center', alignItems: 'center',
   },
-  reactionOverlay: {
-    ...StyleSheet.absoluteFillObject,
-    backgroundColor: 'rgba(0,0,0,0.35)',
-  },
-  reactionPicker: {
-    position: 'absolute',
-    left: 16,
-    right: 16,
-    flexDirection: 'row',
-    justifyContent: 'center',
-    backgroundColor: '#FFF',
-    borderRadius: 40,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    elevation: 12,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-  },
   reactionPickerBtn: {
-    padding: 8,
-    borderRadius: 30,
-    marginHorizontal: 2,
+    flex: 1,
+    minWidth: 0,
+    height: 44,
+    borderRadius: 22,
     alignItems: 'center',
     justifyContent: 'center',
   },

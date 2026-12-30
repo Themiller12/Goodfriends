@@ -213,8 +213,12 @@ try {
                 }
 
                 $before = isset($_GET['before']) && !empty($_GET['before']) ? $_GET['before'] : null;
+                $beforeId = isset($_GET['beforeId']) ? (string)$_GET['beforeId'] : '';
 
                 if ($before !== null) {
+                    $cursorCondition = $beforeId !== ''
+                        ? '(m.created_at < :before OR (m.created_at = :same_time AND m.id < :before_id))'
+                        : 'm.created_at < :before';
                     $stmt = $db->prepare(
                         "SELECT m.*, u1.email as sender_email, u2.email as receiver_email,
                                 rm.message as reply_to_message, rm.sender_id as reply_to_sender_id
@@ -224,8 +228,8 @@ try {
                          LEFT JOIN messages rm ON m.reply_to_id = rm.id
                          WHERE ((m.sender_id = :user_id1 AND m.receiver_id = :other_id1)
                              OR (m.sender_id = :other_id2 AND m.receiver_id = :user_id2))
-                           AND m.created_at < :before
-                         ORDER BY m.created_at DESC
+                           AND $cursorCondition
+                         ORDER BY m.created_at DESC, m.id DESC
                          LIMIT 100"
                     );
                     $stmt->bindParam(':user_id1', $userId);
@@ -233,6 +237,10 @@ try {
                     $stmt->bindParam(':other_id2', $otherUserId);
                     $stmt->bindParam(':user_id2', $userId);
                     $stmt->bindParam(':before', $before);
+                    if ($beforeId !== '') {
+                        $stmt->bindParam(':same_time', $before);
+                        $stmt->bindParam(':before_id', $beforeId);
+                    }
                 } else {
                     $stmt = $db->prepare(
                         "SELECT m.*, u1.email as sender_email, u2.email as receiver_email,
@@ -243,7 +251,7 @@ try {
                          LEFT JOIN messages rm ON m.reply_to_id = rm.id
                          WHERE (m.sender_id = :user_id1 AND m.receiver_id = :other_id1)
                             OR (m.sender_id = :other_id2 AND m.receiver_id = :user_id2)
-                         ORDER BY m.created_at DESC
+                         ORDER BY m.created_at DESC, m.id DESC
                          LIMIT 100"
                     );
                     $stmt->bindParam(':user_id1', $userId);
@@ -278,121 +286,96 @@ try {
             }
 
             if ($action === 'conversations') {
-                $stmt = $db->prepare(
-                    "SELECT DISTINCT
-                        CASE WHEN m.sender_id = :user_id1 THEN m.receiver_id ELSE m.sender_id END as other_user_id,
-                        u.email as other_user_email,
-                        up.first_name as other_user_first_name,
-                        up.last_name as other_user_last_name,
-                        up.phone as other_user_phone,
-                        (SELECT message FROM messages
-                         WHERE (sender_id = :user_id2 AND receiver_id = CASE WHEN m.sender_id = :user_id3 THEN m.receiver_id ELSE m.sender_id END)
-                            OR (sender_id = CASE WHEN m.sender_id = :user_id4 THEN m.receiver_id ELSE m.sender_id END AND receiver_id = :user_id5)
-                         ORDER BY created_at DESC LIMIT 1) as last_message,
-                        (SELECT is_encrypted FROM messages
-                         WHERE (sender_id = :user_id2e AND receiver_id = CASE WHEN m.sender_id = :user_id3e THEN m.receiver_id ELSE m.sender_id END)
-                            OR (sender_id = CASE WHEN m.sender_id = :user_id4e THEN m.receiver_id ELSE m.sender_id END AND receiver_id = :user_id5e)
-                         ORDER BY created_at DESC LIMIT 1) as last_message_is_encrypted,
-                        (SELECT photo_url FROM messages
-                         WHERE (sender_id = :user_id2p AND receiver_id = CASE WHEN m.sender_id = :user_id3p THEN m.receiver_id ELSE m.sender_id END)
-                            OR (sender_id = CASE WHEN m.sender_id = :user_id4p THEN m.receiver_id ELSE m.sender_id END AND receiver_id = :user_id5p)
-                         ORDER BY created_at DESC LIMIT 1) as last_photo_url,
-                        (SELECT created_at FROM messages
-                         WHERE (sender_id = :user_id6 AND receiver_id = CASE WHEN m.sender_id = :user_id7 THEN m.receiver_id ELSE m.sender_id END)
-                            OR (sender_id = CASE WHEN m.sender_id = :user_id8 THEN m.receiver_id ELSE m.sender_id END AND receiver_id = :user_id9)
-                         ORDER BY created_at DESC LIMIT 1) as last_message_time,
-                        (SELECT COUNT(*) FROM messages
-                         WHERE sender_id = CASE WHEN m.sender_id = :user_id10 THEN m.receiver_id ELSE m.sender_id END
-                           AND receiver_id = :user_id11
-                           AND is_read = FALSE) as unread_count,
-                        (EXISTS (
-                            SELECT 1 FROM friend_requests fr
-                            WHERE (
-                                (fr.sender_id = :uid_m1 AND fr.receiver_id = CASE WHEN m.sender_id = :uid_m2 THEN m.receiver_id ELSE m.sender_id END)
-                                OR (fr.sender_id = CASE WHEN m.sender_id = :uid_m3 THEN m.receiver_id ELSE m.sender_id END AND fr.receiver_id = :uid_m4)
-                            ) AND fr.status = 'accepted'
-                        )) as is_mutual
-                     FROM messages m
-                     LEFT JOIN users u ON u.id = CASE WHEN m.sender_id = :user_id12 THEN m.receiver_id ELSE m.sender_id END
-                     LEFT JOIN user_profiles up ON u.id = up.user_id
-                     WHERE (m.sender_id = :user_id13 OR m.receiver_id = :user_id14)
-                     GROUP BY other_user_id
+                // Agrégat par interlocuteur (dernier message, non lus) en une seule requête indexée :
+                // l'ancienne version exécutait plusieurs sous-requêtes corrélées pour chaque message échangé.
+                $aggStmt = $db->prepare(
+                    "SELECT peer_id AS other_user_id, MAX(created_at) AS last_message_time, SUM(unread) AS unread_count
+                     FROM (
+                         SELECT receiver_id AS peer_id, created_at, 0 AS unread FROM messages WHERE sender_id = ?
+                         UNION ALL
+                         SELECT sender_id AS peer_id, created_at, (is_read = 0) AS unread FROM messages WHERE receiver_id = ?
+                     ) t
+                     GROUP BY peer_id
                      ORDER BY last_message_time DESC"
                 );
+                $aggStmt->execute([$userId, $userId]);
+                $aggRows = $aggStmt->fetchAll(PDO::FETCH_ASSOC);
 
-                $stmt->bindParam(':user_id1', $userId);
-                $stmt->bindParam(':user_id2', $userId);
-                $stmt->bindParam(':user_id3', $userId);
-                $stmt->bindParam(':user_id4', $userId);
-                $stmt->bindParam(':user_id5', $userId);
-                $stmt->bindParam(':user_id2e', $userId);
-                $stmt->bindParam(':user_id3e', $userId);
-                $stmt->bindParam(':user_id4e', $userId);
-                $stmt->bindParam(':user_id5e', $userId);
-                $stmt->bindParam(':user_id2p', $userId);
-                $stmt->bindParam(':user_id3p', $userId);
-                $stmt->bindParam(':user_id4p', $userId);
-                $stmt->bindParam(':user_id5p', $userId);
-                $stmt->bindParam(':user_id6', $userId);
-                $stmt->bindParam(':user_id7', $userId);
-                $stmt->bindParam(':user_id8', $userId);
-                $stmt->bindParam(':user_id9', $userId);
-                $stmt->bindParam(':user_id10', $userId);
-                $stmt->bindParam(':user_id11', $userId);
-                $stmt->bindParam(':user_id12', $userId);
-                $stmt->bindParam(':user_id13', $userId);
-                $stmt->bindParam(':user_id14', $userId);
-                $stmt->bindParam(':uid_m1', $userId);
-                $stmt->bindParam(':uid_m2', $userId);
-                $stmt->bindParam(':uid_m3', $userId);
-                $stmt->bindParam(':uid_m4', $userId);
-                $stmt->execute();
+                $profiles = [];
+                $mutualIds = [];
+                if (!empty($aggRows)) {
+                    $peerIds = array_column($aggRows, 'other_user_id');
+                    $placeholders = implode(',', array_fill(0, count($peerIds), '?'));
+                    $profileStmt = $db->prepare(
+                        "SELECT u.id, u.email, up.first_name, up.last_name, up.phone
+                         FROM users u
+                         LEFT JOIN user_profiles up ON up.user_id = u.id
+                         WHERE u.id IN ($placeholders)"
+                    );
+                    $profileStmt->execute($peerIds);
+                    foreach ($profileStmt->fetchAll(PDO::FETCH_ASSOC) as $profile) {
+                        $profiles[$profile['id']] = $profile;
+                    }
 
-                $lastEncryptedStmt = $db->prepare(
-                    "SELECT sender_id, sender_ciphertext, sender_nonce, sender_ephemeral_public_key,
-                            receiver_ciphertext, receiver_nonce, receiver_ephemeral_public_key
-                     FROM messages
-                     WHERE (sender_id = :me1 AND receiver_id = :other1) OR (sender_id = :other2 AND receiver_id = :me2)
+                    $mutualStmt = $db->prepare(
+                        "SELECT sender_id, receiver_id FROM friend_requests
+                         WHERE status = 'accepted' AND (sender_id = ? OR receiver_id = ?)"
+                    );
+                    $mutualStmt->execute([$userId, $userId]);
+                    foreach ($mutualStmt->fetchAll(PDO::FETCH_ASSOC) as $friendship) {
+                        $mutualIds[$friendship['sender_id'] === $userId ? $friendship['receiver_id'] : $friendship['sender_id']] = true;
+                    }
+                }
+
+                // Dernier message de chaque conversation (deux recherches indexées sur sender_id/receiver_id)
+                $lastMessageStmt = $db->prepare(
+                    "(SELECT message, is_encrypted, (photo_url IS NOT NULL AND photo_url <> '') AS has_photo, sender_id,
+                            sender_ciphertext, sender_nonce, sender_ephemeral_public_key,
+                            receiver_ciphertext, receiver_nonce, receiver_ephemeral_public_key, created_at
+                     FROM messages WHERE sender_id = ? AND receiver_id = ? ORDER BY created_at DESC LIMIT 1)
+                     UNION ALL
+                     (SELECT message, is_encrypted, (photo_url IS NOT NULL AND photo_url <> '') AS has_photo, sender_id,
+                            sender_ciphertext, sender_nonce, sender_ephemeral_public_key,
+                            receiver_ciphertext, receiver_nonce, receiver_ephemeral_public_key, created_at
+                     FROM messages WHERE sender_id = ? AND receiver_id = ? ORDER BY created_at DESC LIMIT 1)
                      ORDER BY created_at DESC LIMIT 1"
                 );
 
                 $conversations = [];
-                while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
-                    $lastMessage = $row['last_message'];
+                foreach ($aggRows as $row) {
+                    $peerId = $row['other_user_id'];
+                    $profile = $profiles[$peerId] ?? null;
+                    $lastMessageStmt->execute([$userId, $peerId, $peerId, $userId]);
+                    $lastRow = $lastMessageStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+
+                    $lastMessage = $lastRow['message'] ?? null;
                     $lastEncrypted = null;
-                    $lastHasPhoto = !empty($row['last_photo_url']);
-                    if (isset($row['last_message_is_encrypted']) && (int)$row['last_message_is_encrypted'] === 1) {
+                    $lastHasPhoto = !empty($lastRow['has_photo']);
+                    if ($lastRow && (int)$lastRow['is_encrypted'] === 1) {
                         $lastMessage = 'Message chiffré';
                         // Le serveur ne peut pas lire le message : l'appareil déchiffre l'aperçu avec sa clé
-                        $lastEncryptedStmt->execute([
-                            ':me1' => $userId, ':other1' => $row['other_user_id'],
-                            ':other2' => $row['other_user_id'], ':me2' => $userId,
-                        ]);
-                        $lastRow = $lastEncryptedStmt->fetch(PDO::FETCH_ASSOC);
-                        if ($lastRow) {
-                            $mine = $lastRow['sender_id'] === $userId ? 'sender' : 'receiver';
-                            $lastEncrypted = [
-                                'ciphertext' => $lastRow[$mine . '_ciphertext'],
-                                'nonce' => $lastRow[$mine . '_nonce'],
-                                'ephemeralPublicKey' => $lastRow[$mine . '_ephemeral_public_key'],
-                            ];
-                        }
+                        $mine = $lastRow['sender_id'] === $userId ? 'sender' : 'receiver';
+                        $lastEncrypted = [
+                            'ciphertext' => $lastRow[$mine . '_ciphertext'],
+                            'nonce' => $lastRow[$mine . '_nonce'],
+                            'ephemeralPublicKey' => $lastRow[$mine . '_ephemeral_public_key'],
+                        ];
                     } elseif ($lastHasPhoto && empty($lastMessage)) {
                         $lastMessage = '📷 Photo';
                     }
 
                     $conversations[] = [
-                        'otherUserId' => $row['other_user_id'],
-                        'otherUserEmail' => $row['other_user_email'],
-                        'otherUserFirstName' => $row['other_user_first_name'],
-                        'otherUserLastName' => $row['other_user_last_name'],
-                        'otherUserPhone' => $row['other_user_phone'],
+                        'otherUserId' => $peerId,
+                        'otherUserEmail' => $profile['email'] ?? null,
+                        'otherUserFirstName' => $profile['first_name'] ?? null,
+                        'otherUserLastName' => $profile['last_name'] ?? null,
+                        'otherUserPhone' => $profile['phone'] ?? null,
                         'lastMessage' => $lastMessage,
                         'lastMessageEncrypted' => $lastEncrypted,
                         'lastMessageHasPhoto' => $lastHasPhoto,
                         'lastMessageTime' => $row['last_message_time'],
                         'unreadCount' => (int)$row['unread_count'],
-                        'isMutual' => (bool)$row['is_mutual']
+                        'isMutual' => isset($mutualIds[$peerId])
                     ];
                 }
 
@@ -921,7 +904,7 @@ try {
                         $reactorName = trim(($reactor['first_name'] ?? '') . ' ' . ($reactor['last_name'] ?? '')) ?: "Quelqu'un";
                         $fcm = new FCMService();
                         $token = $fcm->getUserToken($db, $msgRow['sender_id']);
-                        if ($token && $fcm->isMessageNotificationEnabled($db, $msgRow['sender_id'])) {
+                        if ($token && $fcm->isMessageNotificationEnabled($db, $msgRow['sender_id'], 'dm', $userId)) {
                             $preview = ((int)($msgRow['is_encrypted'] ?? 0) === 1)
                                 ? ''
                                 : mb_substr($msgRow['message'] ?? '', 0, 50);
@@ -929,7 +912,7 @@ try {
                                 $token,
                                 "$reactorName a réagi",
                                 $preview ? "$reactorName a réagi $emojiDisplay à \"$preview\"" : "$reactorName a réagi $emojiDisplay à votre message",
-                                ['type' => 'reaction', 'messageId' => $messageId, 'emoji' => $emoji, 'reactorId' => (string)$userId],
+                                ['type' => 'reaction', 'messageId' => $messageId, 'emoji' => $emoji, 'reactorId' => (string)$userId, 'senderId' => (string)$userId],
                                 'reaction_' . $messageId
                             );
                         }
@@ -956,7 +939,7 @@ try {
                     $reactorName = trim(($reactor['first_name'] ?? '') . ' ' . ($reactor['last_name'] ?? '')) ?: "Quelqu'un";
                     $fcm = new FCMService();
                     $token = $fcm->getUserToken($db, $msgRow['sender_id']);
-                    if ($token && $fcm->isMessageNotificationEnabled($db, $msgRow['sender_id'])) {
+                    if ($token && $fcm->isMessageNotificationEnabled($db, $msgRow['sender_id'], 'dm', $userId)) {
                         $preview = ((int)($msgRow['is_encrypted'] ?? 0) === 1)
                             ? ''
                             : mb_substr($msgRow['message'] ?? '', 0, 50);
@@ -964,7 +947,7 @@ try {
                             $token,
                             "$reactorName a réagi",
                             $preview ? "$reactorName a réagi $emojiDisplay à \"$preview\"" : "$reactorName a réagi $emojiDisplay à votre message",
-                            ['type' => 'reaction', 'messageId' => $messageId, 'emoji' => $emoji, 'reactorId' => (string)$userId],
+                            ['type' => 'reaction', 'messageId' => $messageId, 'emoji' => $emoji, 'reactorId' => (string)$userId, 'senderId' => (string)$userId],
                             'reaction_' . $messageId
                         );
                     }

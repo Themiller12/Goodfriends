@@ -81,8 +81,24 @@ function sendResponse($success, $message, $data = null, $code = 200) {
         $response['data'] = $data;
     }
     
-    echo json_encode($response);
+    echo respondEncoded(json_encode($response));
     exit();
+}
+
+// Compresse les réponses JSON volumineuses (listes de contacts, messages…) quand le client accepte gzip.
+function respondEncoded($json) {
+    if ($json === false || strlen($json) < 1024 || !function_exists('gzencode')
+        || stripos($_SERVER['HTTP_ACCEPT_ENCODING'] ?? '', 'gzip') === false
+        || headers_sent() || ini_get('zlib.output_compression')) {
+        return $json;
+    }
+    $compressed = gzencode($json, 5);
+    if ($compressed === false) {
+        return $json;
+    }
+    header('Content-Encoding: gzip');
+    header('Vary: Accept-Encoding');
+    return $compressed;
 }
 
 // Réponse 500 générique : le détail de l'exception reste dans les logs serveur.

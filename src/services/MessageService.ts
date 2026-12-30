@@ -209,6 +209,12 @@ class MessageService {
     return url;
   }
 
+  async getPhotoLink(messageId: string): Promise<string> {
+    const res = await ApiClient.get<{data: {url: string}}>(`/messages.php?action=photo-link&id=${encodeURIComponent(messageId)}`);
+    if (!res.data?.url) throw new Error('Lien indisponible');
+    return res.data.url;
+  }
+
   /**
    * Vérifier si deux utilisateurs sont toujours amis mutuels
    */
@@ -224,10 +230,10 @@ class MessageService {
   /**
    * Récupérer l'historique des messages avec un utilisateur
    */
-  async getConversation(otherUserId: string, before?: string): Promise<Message[]> {
+  async getConversation(otherUserId: string, before?: string, beforeId?: string): Promise<Message[]> {
     try {
       const url = before
-        ? `/messages.php?action=conversation&otherUserId=${otherUserId}&before=${encodeURIComponent(before)}`
+        ? `/messages.php?action=conversation&otherUserId=${encodeURIComponent(otherUserId)}&before=${encodeURIComponent(before)}${beforeId ? `&beforeId=${encodeURIComponent(beforeId)}` : ''}`
         : `/messages.php?action=conversation&otherUserId=${otherUserId}`;
       const response = await ApiClient.get(url) as any;
       return await this.decryptMessages(response.data);
@@ -310,14 +316,14 @@ class MessageService {
   /**
    * Récupérer la liste des conversations
    */
-  async getConversations(): Promise<Conversation[]> {
+  async getConversations(forceRefresh = false): Promise<Conversation[]> {
     try {
       // Essayer de récupérer depuis le cache d'abord
       const cachedConversations = await CacheService.getCachedConversations();
       const isCacheValid = await CacheService.isConversationsCacheValid();
       
       // Si le cache est valide, le retourner
-      if (cachedConversations && isCacheValid) {
+      if (!forceRefresh && cachedConversations && isCacheValid) {
         console.log('[MessageService] Using cached conversations');
         // Lancer une mise à jour en arrière-plan
         this.updateConversationsCache().catch(err => 

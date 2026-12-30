@@ -49,6 +49,9 @@ export interface Child {
   id: string;
   firstName: string;
   dateOfBirth?: Date;
+  birthYear?: number;
+  birthYearEstimated?: boolean;
+  age?: number;
   gender?: 'male' | 'female' | 'other';
   notes?: string;
   gifts?: string[]; // Liste des cadeaux offerts
@@ -70,6 +73,41 @@ export interface NoteEntry {
   updatedAt: string; // ISO date string
 }
 
+// Type d'une note datée
+export type ContactNoteKind = 'note' | 'move' | 'job' | 'family' | 'health' | 'other';
+export type DatePrecision = 'day' | 'month' | 'year';
+
+// Note datée / fait marquant sur un contact (synchronisée avec le serveur)
+export interface ContactNote {
+  id: string;
+  contactId: string;
+  kind: ContactNoteKind;
+  content: string;
+  eventDate: string | null; // AAAA-MM-JJ (premier jour de la période si la précision est le mois ou l'année)
+  datePrecision: DatePrecision;
+  remindOn: string | null; // AAAA-MM-JJ
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ContactNoteInput = Pick<ContactNote, 'kind' | 'content' | 'eventDate' | 'datePrecision' | 'remindOn'>;
+
+// Idée cadeau ou cadeau déjà offert à un contact
+export interface ContactGift {
+  id: string;
+  contactId: string;
+  title: string;
+  status: 'idea' | 'offered';
+  budget: number | null;
+  occasion: string | null;
+  offeredOn: string | null; // AAAA-MM-JJ
+  notes: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ContactGiftInput = Pick<ContactGift, 'title' | 'status' | 'budget' | 'occasion' | 'offeredOn' | 'notes'>;
+
 // Contact
 export interface Contact {
   id: string;
@@ -78,6 +116,8 @@ export interface Contact {
   email?: string;
   phone?: string;
   dateOfBirth?: Date;
+  birthYear?: number;
+  birthYearEstimated?: boolean;
   age?: number;
   photo?: string;
   gender?: 'male' | 'female' | 'other';
@@ -94,6 +134,8 @@ export interface Contact {
   createdAt: Date;
   updatedAt: Date;
   lastContactedAt?: Date; // Date du dernier vrai contact (appel, message GF, action manuelle)
+  // Rythme de contact souhaité : absent = rythme par défaut de l'application, 0 = aucun rappel, sinon nombre de jours
+  contactFrequencyDays?: number | null;
 }
 
 // Groupe de contacts
@@ -194,6 +236,7 @@ export interface GroupMember {
 // Groupe de conversation (stocké localement)
 export interface GroupChat {
   id: string;
+  createdBy?: string;
   name: string;
   members: GroupMember[];
   messages: GroupMessage[];

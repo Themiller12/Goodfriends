@@ -56,6 +56,8 @@ CREATE TABLE contacts (
     email VARCHAR(255),
     phone VARCHAR(50),
     date_of_birth DATE,
+    birth_year SMALLINT UNSIGNED NULL,
+    birth_year_estimated TINYINT(1) NOT NULL DEFAULT 0,
     age INT,
     address TEXT,
     notes TEXT,
@@ -63,6 +65,8 @@ CREATE TABLE contacts (
     allergies TEXT,
     travels TEXT,
     photo LONGTEXT,
+    -- NULL : rythme par défaut de l'application ; 0 : aucun rappel ; sinon nombre de jours entre deux contacts
+    contact_frequency_days INT NULL,
     is_goodfriends_user BOOLEAN DEFAULT FALSE,
     goodfriends_user_id VARCHAR(50),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -72,6 +76,38 @@ CREATE TABLE contacts (
     INDEX idx_user_id (user_id),
     INDEX idx_name (first_name, last_name),
     INDEX idx_goodfriends_user_id (goodfriends_user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Notes datées et faits marquants sur un contact (déménagement, nouveau travail, santé…)
+CREATE TABLE contact_notes (
+    id VARCHAR(50) PRIMARY KEY,
+    contact_id VARCHAR(50) NOT NULL,
+    kind VARCHAR(20) NOT NULL DEFAULT 'note',
+    content TEXT NOT NULL,
+    event_date DATE NULL,
+    date_precision ENUM('day', 'month', 'year') NOT NULL DEFAULT 'day',
+    remind_on DATE NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (contact_id) REFERENCES contacts(id) ON DELETE CASCADE,
+    INDEX idx_contact_id (contact_id),
+    INDEX idx_remind_on (remind_on)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Idées cadeaux et cadeaux déjà offerts à un contact
+CREATE TABLE contact_gifts (
+    id VARCHAR(50) PRIMARY KEY,
+    contact_id VARCHAR(50) NOT NULL,
+    title VARCHAR(200) NOT NULL,
+    status ENUM('idea', 'offered') NOT NULL DEFAULT 'idea',
+    budget DECIMAL(10, 2) NULL,
+    occasion VARCHAR(100) NULL,
+    offered_on DATE NULL,
+    notes TEXT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (contact_id) REFERENCES contacts(id) ON DELETE CASCADE,
+    INDEX idx_contact_id (contact_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Table de liaison contacts-groupes (many-to-many)
@@ -111,6 +147,8 @@ CREATE TABLE children (
     first_name VARCHAR(100) NOT NULL,
     last_name VARCHAR(100),
     date_of_birth DATE,
+    birth_year SMALLINT UNSIGNED NULL,
+    birth_year_estimated TINYINT(1) NOT NULL DEFAULT 0,
     gender ENUM('male', 'female', 'other'),
     notes TEXT,
     gifts TEXT,
@@ -167,11 +205,22 @@ CREATE TABLE friend_requests (
     status ENUM('pending', 'accepted', 'rejected', 'deleted') DEFAULT 'pending',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    sender_contact_id VARCHAR(50) NULL,
     FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE,
     FOREIGN KEY (receiver_id) REFERENCES users(id) ON DELETE CASCADE,
     INDEX idx_sender (sender_id),
     INDEX idx_receiver (receiver_id),
     INDEX idx_status (status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Propositions de complétion d'un contact relié à un compte GoodFriends (informations du profil absentes du contact)
+CREATE TABLE contact_link_proposals (
+    contact_id VARCHAR(50) PRIMARY KEY,
+    user_id VARCHAR(50) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (contact_id) REFERENCES contacts(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    INDEX idx_user_id (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Table des groupes de conversation (messagerie)
@@ -183,6 +232,16 @@ CREATE TABLE group_chats (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE CASCADE,
     INDEX idx_created_by (created_by)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Notifications par conversation (0 = actives, -1 = sans limite, sinon timestamp en ms)
+CREATE TABLE conversation_settings (
+    user_id VARCHAR(50) NOT NULL,
+    scope ENUM('dm', 'group') NOT NULL,
+    target_id VARCHAR(50) NOT NULL,
+    muted_until BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, scope, target_id),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Membres des groupes de conversation

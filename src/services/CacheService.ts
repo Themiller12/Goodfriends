@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import {Contact, ContactGroup} from '../types';
+import {Contact, ContactGroup, GroupChat} from '../types';
 import {Conversation} from './MessageService';
 
 const CACHE_KEYS = {
@@ -15,6 +15,27 @@ const CACHE_KEYS = {
 const CACHE_VALIDITY = 5 * 60 * 1000; // 5 minutes
 
 class CacheService {
+  private async conversationListKey(): Promise<string> {
+    const raw = await AsyncStorage.getItem('@current_user');
+    const user = raw ? JSON.parse(raw) : null;
+    if (!user?.id) throw new Error('Utilisateur non connecté');
+    return `@conversation_list_${user.id}`;
+  }
+
+  async cacheConversationList(data: {conversations: Conversation[]; groups: GroupChat[]; contacts: Contact[]}): Promise<void> {
+    const key = await this.conversationListKey();
+    await AsyncStorage.setItem(key, JSON.stringify({
+      ...data,
+      groups: data.groups.map(g => ({...g, messages: g.messages.slice(-1)})),
+    }));
+  }
+
+  async getCachedConversationList(): Promise<{conversations: Conversation[]; groups: GroupChat[]; contacts: Contact[]} | null> {
+    const key = await this.conversationListKey();
+    const raw = await AsyncStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  }
+
   /**
    * Sauvegarder les contacts en cache
    */

@@ -1,6 +1,7 @@
 <?php
 require_once 'config.php';
 require_once 'FCMService.php';
+require_once 'friend_contacts.php';
 
 $database = new Database();
 $db = $database->getConnection();
@@ -124,15 +125,25 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'send') 
         }
     }
     
+    // Contact que l'expéditeur relie à ce futur ami (choisi dans l'application) : il sera relié à l'acceptation
+    $senderContactId = null;
+    if (isset($data['contactId']) && $data['contactId'] !== '') {
+        if (!is_string($data['contactId']) || !isLinkableContact($db, $userId, $data['contactId'], $receiverId)) {
+            sendResponse(false, 'Contact à relier invalide', null, 400);
+        }
+        $senderContactId = $data['contactId'];
+    }
+
     $requestId = generateId();
-    
-    $query = "INSERT INTO friend_requests (id, sender_id, receiver_id, status) 
-              VALUES (:id, :sender_id, :receiver_id, 'pending')";
+
+    $query = "INSERT INTO friend_requests (id, sender_id, receiver_id, sender_contact_id, status)
+              VALUES (:id, :sender_id, :receiver_id, :sender_contact_id, 'pending')";
     
     $stmt = $db->prepare($query);
     $stmt->bindParam(':id', $requestId);
     $stmt->bindParam(':sender_id', $userId);
     $stmt->bindParam(':receiver_id', $receiverId);
+    $stmt->bindParam(':sender_contact_id', $senderContactId);
     
     if ($stmt->execute()) {
         // Envoyer une notification FCM au destinataire
@@ -244,7 +255,7 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'accept'
     $requestId = $data['requestId'];
     
     // Vérifier que la demande existe et est pour cet utilisateur
-    $checkQuery = "SELECT sender_id, receiver_id FROM friend_requests 
+    $checkQuery = "SELECT sender_id, receiver_id, sender_contact_id FROM friend_requests 
                    WHERE id = :id AND receiver_id = :user_id AND status = 'pending'";
     $checkStmt = $db->prepare($checkQuery);
     $checkStmt->bindParam(':id', $requestId);
@@ -258,6 +269,13 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'accept'
     $request = $checkStmt->fetch(PDO::FETCH_ASSOC);
     $senderId = $request['sender_id'];
     $receiverId = $request['receiver_id'];
+    // Contact que le sender avait choisi en envoyant la demande ; contact choisi par le receiver (ou création forcée)
+    $senderContactId = !empty($request['sender_contact_id']) ? $request['sender_contact_id'] : null;
+    $linkContactId = isset($data['linkContactId']) && is_string($data['linkContactId']) && $data['linkContactId'] !== '' ? $data['linkContactId'] : null;
+    $createNew = isset($data['createNew']) && $data['createNew'] === true;
+    if ($linkContactId !== null && !isLinkableContact($db, $receiverId, $linkContactId, $senderId)) {
+        sendResponse(false, 'Contact à relier invalide', null, 400);
+    }
     
     // Commencer une transaction
     $db->beginTransaction();
@@ -293,141 +311,22 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'accept'
         $receiverStmt->execute();
         $receiverInfo = $receiverStmt->fetch(PDO::FETCH_ASSOC);
         
-        // Vérifier si le receiver a déjà un contact avec le sender
-        // (via goodfriends_user_id, email ou téléphone)
-        $checkExistingContact1 = "SELECT id FROM contacts 
-                                  WHERE user_id = :user_id 
-                                  AND (
-                                      goodfriends_user_id = :gf_user_id
-                                      OR (email IS NOT NULL AND email != '' AND email = :email)
-                                      OR (phone IS NOT NULL AND phone != '' AND phone = :phone)
-                                  )
-                                  LIMIT 1";
-        $checkStmt1 = $db->prepare($checkExistingContact1);
-        $checkStmt1->bindParam(':user_id', $receiverId);
-        $checkStmt1->bindParam(':gf_user_id', $senderId);
-        $checkStmt1->bindParam(':email', $senderInfo['email']);
-        $checkStmt1->bindParam(':phone', $senderInfo['phone']);
-        $checkStmt1->execute();
+        // Relier le sender à un contact existant du receiver (choisi par lui, sinon reconnu par compte, e-mail ou
+        // téléphone) ou en créer un : jamais de doublon, et les informations déjà saisies ne sont pas modifiées.
+        $senderLink = linkFriendContact($db, $receiverId, $senderId, $senderInfo, $linkContactId, $createNew);
+        $contactId1 = $senderLink['contactId'];
         
-        $senderFirstName = (!empty($senderInfo['first_name'])) ? $senderInfo['first_name'] : 'Prénom';
-        $senderLastName = (!empty($senderInfo['last_name'])) ? $senderInfo['last_name'] : 'Non renseigné';
-        
-        if ($checkStmt1->rowCount() > 0) {
-            // Mettre à jour le contact existant
-            $existingContact = $checkStmt1->fetch(PDO::FETCH_ASSOC);
-            $contactId1 = $existingContact['id'];
-            
-            $updateContact1 = "UPDATE contacts 
-                              SET is_goodfriends_user = 1,
-                                  goodfriends_user_id = :gf_user_id,
-                                  email = COALESCE(NULLIF(email, ''), :email),
-                                  phone = COALESCE(NULLIF(phone, ''), :phone),
-                                  date_of_birth = COALESCE(date_of_birth, :date_of_birth),
-                                  photo = COALESCE(NULLIF(photo, ''), :photo),
-                                  updated_at = NOW()
-                              WHERE id = :id";
-            $stmt1 = $db->prepare($updateContact1);
-            $stmt1->bindParam(':id', $contactId1);
-            $stmt1->bindParam(':gf_user_id', $senderId);
-            $stmt1->bindParam(':email', $senderInfo['email']);
-            $stmt1->bindParam(':phone', $senderInfo['phone']);
-            $stmt1->bindParam(':date_of_birth', $senderInfo['date_of_birth']);
-            $stmt1->bindParam(':photo', $senderInfo['photo']);
-            $stmt1->execute();
-        } else {
-            // Créer le contact du sender chez le receiver
-            $contactId1 = generateId();
-            
-            $insertContact1 = "INSERT INTO contacts 
-                              (id, user_id, first_name, last_name, email, phone, date_of_birth, 
-                               photo, notes, is_goodfriends_user, goodfriends_user_id)
-                              VALUES (:id, :user_id, :first_name, :last_name, :email, :phone, 
-                                      :date_of_birth, :photo, :notes, 1, :gf_user_id)";
-            $stmt1 = $db->prepare($insertContact1);
-            $stmt1->bindParam(':id', $contactId1);
-            $stmt1->bindParam(':user_id', $receiverId);
-            $stmt1->bindParam(':first_name', $senderFirstName);
-            $stmt1->bindParam(':last_name', $senderLastName);
-            $stmt1->bindParam(':email', $senderInfo['email']);
-            $stmt1->bindParam(':phone', $senderInfo['phone']);
-            $stmt1->bindParam(':date_of_birth', $senderInfo['date_of_birth']);
-            $stmt1->bindParam(':photo', $senderInfo['photo']);
-            $stmt1->bindParam(':notes', $senderInfo['notes']);
-            $stmt1->bindParam(':gf_user_id', $senderId);
-            $stmt1->execute();
-        }
-        
-        // Vérifier si le sender a déjà un contact avec le receiver
-        // (via goodfriends_user_id, email ou téléphone)
-        $checkExistingContact2 = "SELECT id FROM contacts 
-                                  WHERE user_id = :user_id 
-                                  AND (
-                                      goodfriends_user_id = :gf_user_id
-                                      OR (email IS NOT NULL AND email != '' AND email = :email)
-                                      OR (phone IS NOT NULL AND phone != '' AND phone = :phone)
-                                  )
-                                  LIMIT 1";
-        $checkStmt2 = $db->prepare($checkExistingContact2);
-        $checkStmt2->bindParam(':user_id', $senderId);
-        $checkStmt2->bindParam(':gf_user_id', $receiverId);
-        $checkStmt2->bindParam(':email', $receiverInfo['email']);
-        $checkStmt2->bindParam(':phone', $receiverInfo['phone']);
-        $checkStmt2->execute();
-        
-        $receiverFirstName = (!empty($receiverInfo['first_name'])) ? $receiverInfo['first_name'] : 'Prénom';
-        $receiverLastName = (!empty($receiverInfo['last_name'])) ? $receiverInfo['last_name'] : 'Non renseigné';
-        
-        if ($checkStmt2->rowCount() > 0) {
-            // Mettre à jour le contact existant
-            $existingContact = $checkStmt2->fetch(PDO::FETCH_ASSOC);
-            $contactId2 = $existingContact['id'];
-            
-            $updateContact2 = "UPDATE contacts 
-                              SET is_goodfriends_user = 1,
-                                  goodfriends_user_id = :gf_user_id,
-                                  email = COALESCE(NULLIF(email, ''), :email),
-                                  phone = COALESCE(NULLIF(phone, ''), :phone),
-                                  date_of_birth = COALESCE(date_of_birth, :date_of_birth),
-                                  photo = COALESCE(NULLIF(photo, ''), :photo),
-                                  updated_at = NOW()
-                              WHERE id = :id";
-            $stmt2 = $db->prepare($updateContact2);
-            $stmt2->bindParam(':id', $contactId2);
-            $stmt2->bindParam(':gf_user_id', $receiverId);
-            $stmt2->bindParam(':email', $receiverInfo['email']);
-            $stmt2->bindParam(':phone', $receiverInfo['phone']);
-            $stmt2->bindParam(':date_of_birth', $receiverInfo['date_of_birth']);
-            $stmt2->bindParam(':photo', $receiverInfo['photo']);
-            $stmt2->execute();
-        } else {
-            // Créer le contact du receiver chez le sender
-            $contactId2 = generateId();
-            
-            $insertContact2 = "INSERT INTO contacts 
-                              (id, user_id, first_name, last_name, email, phone, date_of_birth, 
-                               photo, notes, is_goodfriends_user, goodfriends_user_id)
-                              VALUES (:id, :user_id, :first_name, :last_name, :email, :phone, 
-                                      :date_of_birth, :photo, :notes, 1, :gf_user_id)";
-            $stmt2 = $db->prepare($insertContact2);
-            $stmt2->bindParam(':id', $contactId2);
-            $stmt2->bindParam(':user_id', $senderId);
-            $stmt2->bindParam(':first_name', $receiverFirstName);
-            $stmt2->bindParam(':last_name', $receiverLastName);
-            $stmt2->bindParam(':email', $receiverInfo['email']);
-            $stmt2->bindParam(':phone', $receiverInfo['phone']);
-            $stmt2->bindParam(':date_of_birth', $receiverInfo['date_of_birth']);
-            $stmt2->bindParam(':photo', $receiverInfo['photo']);
-            $stmt2->bindParam(':notes', $receiverInfo['notes']);
-            $stmt2->bindParam(':gf_user_id', $receiverId);
-            $stmt2->execute();
-        }
+        // Même chose pour le sender : le contact qu'il avait choisi en envoyant la demande, sinon un contact reconnu
+        $receiverLink = linkFriendContact($db, $senderId, $receiverId, $receiverInfo, $senderContactId);
+        $contactId2 = $receiverLink['contactId'];
         
         $db->commit();
         
         sendResponse(true, 'Demande acceptée et contacts créés', [
             'contactId1' => $contactId1,
-            'contactId2' => $contactId2
+            'contactId2' => $contactId2,
+            // Vrai si un nouveau contact a été créé (faux : un contact existant a été relié)
+            'contactCreated' => $senderLink['created']
         ], 200);
         
     } catch (Exception $e) {

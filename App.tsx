@@ -4,8 +4,8 @@
  */
 
 import 'react-native-get-random-values';
-import React, {useEffect, useRef} from 'react';
-import {StatusBar, AppState, AppStateStatus} from 'react-native';
+import React, {useEffect, useRef, useState} from 'react';
+import {StatusBar, AppState, AppStateStatus, Alert} from 'react-native';
 import {SafeAreaProvider} from 'react-native-safe-area-context';
 import {GestureHandlerRootView} from 'react-native-gesture-handler';
 import {NavigationContainerRef} from '@react-navigation/native';
@@ -21,12 +21,21 @@ import MessageService from './src/services/MessageService';
 import FriendRequestService from './src/services/FriendRequestService';
 import OutboxService from './src/services/OutboxService';
 import AuthService from './src/services/AuthService';
-import {startNotificationsForUser} from './src/services/PushSetup';
+import ShareService from './src/services/ShareService';
+import AppLockService from './src/services/AppLockService';
+import LockScreen from './src/components/LockScreen';
+import AppLockOffer from './src/components/AppLockOffer';
+import {startNotificationsForUser, stopNotificationsForUser} from './src/services/PushSetup';
 import {ThemeProvider} from './src/context/ThemeContext';
 import {KeyboardProvider} from 'react-native-keyboard-controller';
 
 function App(): React.JSX.Element {
   const navigationRef = useRef<NavigationContainerRef<any>>(null);
+  // L'état de verrouillage est connu avant d'afficher quoi que ce soit (pas d'éclair de l'accueil)
+  const [lockReady, setLockReady] = useState(false);
+  useEffect(() => {
+    AppLockService.init().finally(() => setLockReady(true));
+  }, []);
   // Stocke la notification cold-start en attendant que le navigator soit prêt
   const pendingNavRef = useRef<{type: string; data: Record<string, string>} | null>(null);
 
@@ -53,6 +62,20 @@ function App(): React.JSX.Element {
       pendingNavRef.current = null;
       navigateFromNotification(type, data);
     }
+    openPendingShare();
+  };
+
+  // Contenu partagé depuis une autre application (galerie, fichiers…) : choix de la conversation
+  const openPendingShare = async () => {
+    const nav = navigationRef.current;
+    if (!nav?.isReady()) return;
+    const share = await ShareService.consumePending();
+    if (!share) return;
+    if (!(await AuthService.isLoggedIn())) {
+      Alert.alert('Connexion requise', 'Connectez-vous à Goodfriends puis partagez à nouveau le contenu.');
+      return;
+    }
+    nav.navigate('ShareTarget', {share});
   };
 
   useEffect(() => {
@@ -79,6 +102,8 @@ function App(): React.JSX.Element {
       popInitialNotification: true,
       requestPermissions: false,
     });
+
+    const unsubscribeShare = ShareService.subscribe(openPendingShare);
 
     // Listener Firebase : tap sur notification depuis l'arrière-plan
     const unsubscribeFCM = onNotificationOpenedApp(getMessaging(), (remoteMessage) => {
@@ -127,6 +152,7 @@ function App(): React.JSX.Element {
 
     // Vérifier les notifications lorsque l'application revient en premier plan
     const handleAppStateChange = async (nextAppState: AppStateStatus) => {
+      AppLockService.handleAppState(nextAppState);
       if (nextAppState === 'active') {
         // Vérifier si l'utilisateur est connecté avant de vérifier les notifications
         const isLoggedIn = await AuthService.isLoggedIn();
@@ -143,8 +169,21 @@ function App(): React.JSX.Element {
     return () => {
       subscription.remove();
       unsubscribeFCM();
+      unsubscribeShare();
     };
   }, []);
+
+  // Code de verrouillage oublié : déconnexion (le verrouillage est désactivé par la déconnexion)
+  const handleForgotPin = async () => {
+    try {
+      await stopNotificationsForUser();
+      await AuthService.logout();
+    } catch (error) {
+      console.error('Error logging out:', error);
+    }
+    AppLockService.unlock();
+    navigationRef.current?.reset({index: 0, routes: [{name: 'Login'}]});
+  };
 
   return (
     <ThemeProvider>
@@ -152,7 +191,9 @@ function App(): React.JSX.Element {
         <SafeAreaProvider>
           <KeyboardProvider>
             <StatusBar barStyle="light-content" backgroundColor="transparent" translucent />
-            <AppNavigator ref={navigationRef} onReady={handleNavigatorReady} />
+            {lockReady && <AppNavigator ref={navigationRef} onReady={handleNavigatorReady} />}
+            {lockReady && <AppLockOffer />}
+            {lockReady && <LockScreen onForgotPin={handleForgotPin} />}
           </KeyboardProvider>
         </SafeAreaProvider>
       </GestureHandlerRootView>

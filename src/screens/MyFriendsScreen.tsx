@@ -18,6 +18,8 @@ import FriendRequestService, {FriendRequest, GoodFriendsUser} from '../services/
 import StorageService from '../services/StorageService';
 import OnlineStatusService from '../services/OnlineStatusService';
 import OnlineIndicator from '../components/OnlineIndicator';
+import LinkProposalsHost from '../components/LinkProposalsHost';
+import {useLinkContactChooser} from '../hooks/useLinkContactChooser';
 import {Contact} from '../types';
 
 interface MyFriendsScreenProps {
@@ -33,6 +35,8 @@ const MyFriendsScreen: React.FC<MyFriendsScreenProps> = ({navigation}) => {
   const [firstLoad, setFirstLoad] = useState(true);
   const [activeTab, setActiveTab] = useState<'received' | 'sent' | 'friends'>('received');
   const [onlineStatuses, setOnlineStatuses] = useState<Record<string, boolean>>({});
+  const [proposalSignal, setProposalSignal] = useState(0);
+  const linkChooser = useLinkContactChooser();
 
   useEffect(() => {
     loadData();
@@ -102,8 +106,20 @@ const MyFriendsScreen: React.FC<MyFriendsScreenProps> = ({navigation}) => {
           text: 'Accepter',
           onPress: async () => {
             try {
-              await FriendRequestService.acceptFriendRequest(request.id);
-              Alert.alert('Succès', `${senderName} a été ajouté à vos contacts.`);
+              // Un contact déjà créé correspond-il à cette personne ? (évite un doublon)
+              const choice = await linkChooser.choose(
+                {firstName: request.firstName, lastName: request.lastName, email: request.email, phone: request.phone},
+                senderName,
+              );
+              if (!choice) return;
+              const result = await FriendRequestService.acceptFriendRequest(request.id, choice);
+              Alert.alert(
+                'Succès',
+                result.contactCreated
+                  ? `${senderName} a été ajouté à vos contacts.`
+                  : `${senderName} a été relié à votre contact existant.`,
+              );
+              setProposalSignal(signal => signal + 1);
               await loadData();
             } catch (error: any) {
               Alert.alert('Erreur', 'Impossible d\'accepter la demande');
@@ -348,6 +364,9 @@ const MyFriendsScreen: React.FC<MyFriendsScreenProps> = ({navigation}) => {
           }
         />
       )}
+
+      {linkChooser.element}
+      <LinkProposalsHost checkSignal={proposalSignal} onApplied={loadData} />
     </View>
   );
 };

@@ -73,6 +73,15 @@ const SettingsScreen: React.FC<SettingsScreenProps> = ({navigation}) => {
       bg: '#FFEBEE',
       onPress: () => navigation.navigate('PrivacySettings'),
     },
+    {
+      id: 'applock',
+      title: 'Verrouillage',
+      subtitle: "Code, empreinte ou visage à l'ouverture",
+      icon: 'fingerprint',
+      color: '#00695C',
+      bg: '#E0F2F1',
+      onPress: () => navigation.navigate('AppLockSettings'),
+    },
   ];
 
   const S = createStyles(theme);
@@ -109,7 +118,7 @@ const SettingsScreen: React.FC<SettingsScreenProps> = ({navigation}) => {
         ))}
       </View>
 
-      <Text style={S.versionText}>GoodFriends — Version 2.0</Text>
+      <Text style={S.versionText}>GoodFriends — Version 2.2</Text>
     </ScrollView>
   );
 };

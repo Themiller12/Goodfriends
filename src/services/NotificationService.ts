@@ -4,6 +4,8 @@ import PushNotification, {Importance} from 'react-native-push-notification';
 import StorageService from './StorageService';
 import E2EEService from './E2EEService';
 import ApiClient from './ApiClient';
+import ConversationSettingsService from './ConversationSettingsService';
+import {parseBirthDate} from '../utils/birthday';
 import {Contact, Child} from '../types';
 
 const NOTIFICATION_SETTINGS_KEY = '@notification_settings';
@@ -270,8 +272,8 @@ class NotificationService {
     }
 
     // Notification pour le contact
-    if (contact.dateOfBirth) {
-      const birthDate = new Date(contact.dateOfBirth);
+    const birthDate = parseBirthDate(contact.dateOfBirth);
+    if (birthDate) {
       const fullName = `${contact.firstName} ${contact.lastName}`;
       
       // Notification la veille
@@ -294,8 +296,8 @@ class NotificationService {
     // Notifications pour les enfants
     if (contact.children && contact.children.length > 0) {
       contact.children.forEach((child: Child) => {
-        if (child.dateOfBirth) {
-          const birthDate = new Date(child.dateOfBirth);
+        const birthDate = parseBirthDate(child.dateOfBirth);
+        if (birthDate) {
           const childName = `${child.firstName} (enfant de ${contact.firstName})`;
           
           // Notification la veille
@@ -443,6 +445,7 @@ class NotificationService {
       console.log('[NotificationService] Message notifications are disabled, skipping');
       return;
     }
+    if (senderId && await ConversationSettingsService.isMuted({scope: 'dm', targetId: senderId})) return;
 
     const hasPermission = await this.requestPostNotificationsPermission();
     console.log(`[NotificationService] Has notification permission: ${hasPermission}`);
@@ -494,6 +497,7 @@ class NotificationService {
     const settings = await this.getSettings();
     if (!settings.messageNotificationsEnabled) return;
 
+    if (await ConversationSettingsService.isMuted({scope: 'dm', targetId: senderId})) return;
     if (Platform.OS === 'android' && Platform.Version >= 33) {
       const allowed = await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
       if (!allowed) return;
@@ -590,6 +594,7 @@ class NotificationService {
   ): Promise<void> {
     const settings = await this.getSettings();
     if (!settings.messageNotificationsEnabled) return;
+    if (senderId && await ConversationSettingsService.isMuted({scope: 'dm', targetId: senderId})) return;
     const hasPermission = await this.requestPostNotificationsPermission();
     if (!hasPermission) return;
 
@@ -657,6 +662,8 @@ class NotificationService {
   async showGenericNotification(title: string, body: string, data: Record<string, string> = {}): Promise<void> {
     const settings = await this.getSettings();
     if (!settings.messageNotificationsEnabled) return;
+    if (data.groupId && await ConversationSettingsService.isMuted({scope: 'group', targetId: data.groupId})) return;
+    if (!data.groupId && data.senderId && await ConversationSettingsService.isMuted({scope: 'dm', targetId: data.senderId})) return;
     if (!(await this.requestPostNotificationsPermission())) return;
 
     PushNotification.localNotification({

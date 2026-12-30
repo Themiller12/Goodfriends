@@ -4,6 +4,7 @@ import API_CONFIG from '../config/api';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import E2EEService from './E2EEService';
 import OnlineStatusService from './OnlineStatusService';
+import AppLockService from './AppLockService';
 
 interface ApiResponse<T> {
   success: boolean;
@@ -270,6 +271,8 @@ class AuthService {
         '@notification_message_setting_pending',
         '@outbox',
       ]);
+      // Le code de verrouillage est propre à la session de l'appareil
+      await AppLockService.disable();
       this.notifyAuthChange(false);
     } catch (error) {
       console.error('Error logging out:', error);

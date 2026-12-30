@@ -14,6 +14,8 @@ import {Neutral, Spacing, Radius, Shadow, Typography, Semantic} from '../theme/d
 import NotificationService from '../services/NotificationService';
 import MessageService from '../services/MessageService';
 import FriendRequestService from '../services/FriendRequestService';
+import RecontactSettingsService from '../services/RecontactSettingsService';
+import {DEFAULT_FREQUENCY_CHOICES, DEFAULT_RECONTACT_SETTINGS, RecontactSettings} from '../utils/recontact';
 
 interface NotificationSettingsScreenProps {
   navigation: any;
@@ -23,10 +25,23 @@ const NotificationSettingsScreen: React.FC<NotificationSettingsScreenProps> = ({
   const {theme} = useTheme();
   const [birthdayNotificationsEnabled, setBirthdayNotificationsEnabled] = useState(true);
   const [messageNotificationsEnabled, setMessageNotificationsEnabled] = useState(true);
+  const [recontactSettings, setRecontactSettings] = useState<RecontactSettings>(DEFAULT_RECONTACT_SETTINGS);
 
   useEffect(() => {
     loadNotificationSettings();
+    RecontactSettingsService.get().then(setRecontactSettings);
   }, []);
+
+  const updateRecontactSettings = async (patch: Partial<RecontactSettings>) => {
+    const previous = recontactSettings;
+    setRecontactSettings({...previous, ...patch});
+    try {
+      setRecontactSettings(await RecontactSettingsService.set(patch));
+    } catch {
+      setRecontactSettings(previous);
+      Alert.alert('Erreur', 'Impossible de modifier ce réglage');
+    }
+  };
 
   const loadNotificationSettings = async () => {
     const applySettings = async () => {
@@ -168,6 +183,48 @@ const NotificationSettingsScreen: React.FC<NotificationSettingsScreenProps> = ({
       </View>
 
       <View style={styles(theme).section}>
+        <Text style={styles(theme).sectionTitle}>Reprendre contact</Text>
+
+        <View style={styles(theme).notificationRow}>
+          <View style={styles(theme).notificationInfo}>
+            <Text style={styles(theme).notificationTitle}>Rappels sur l'accueil</Text>
+            <Text style={styles(theme).notificationDescription}>
+              Afficher les contacts à relancer selon le rythme souhaité
+            </Text>
+          </View>
+          <Switch
+            value={recontactSettings.enabled}
+            onValueChange={value => updateRecontactSettings({enabled: value})}
+            trackColor={{false: '#767577', true: '#81b0ff'}}
+            thumbColor={recontactSettings.enabled ? theme.primary : '#f4f3f4'}
+          />
+        </View>
+
+        {recontactSettings.enabled && (
+          <View style={styles(theme).frequencyBlock}>
+            <Text style={styles(theme).notificationDescription}>
+              Rythme par défaut (modifiable pour chaque contact depuis sa fiche)
+            </Text>
+            <View style={styles(theme).chipRow}>
+              {DEFAULT_FREQUENCY_CHOICES.map(choice => {
+                const selected = recontactSettings.defaultDays === choice.value;
+                return (
+                  <TouchableOpacity
+                    key={choice.value}
+                    accessibilityRole="button"
+                    accessibilityState={{selected}}
+                    style={[styles(theme).chip, selected && {backgroundColor: theme.primary, borderColor: theme.primary}]}
+                    onPress={() => updateRecontactSettings({defaultDays: choice.value})}>
+                    <Text style={[styles(theme).chipText, selected && {color: '#FFF'}]}>{choice.label}</Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </View>
+        )}
+      </View>
+
+      <View style={styles(theme).section}>
         <Text style={styles(theme).sectionTitle}>Tests & Dépannage</Text>
         
         <TouchableOpacity
@@ -242,6 +299,28 @@ const styles = (theme: any) => StyleSheet.create({
     marginHorizontal: Spacing.base,
     overflow: 'hidden',
     ...Shadow.sm,
+  },
+  frequencyBlock: {
+    paddingHorizontal: Spacing.base,
+    paddingBottom: Spacing.base,
+  },
+  chipRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: Spacing.sm,
+  },
+  chip: {
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: Radius.full,
+    borderWidth: 1.5,
+    borderColor: Neutral[200],
+  },
+  chipText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: Neutral[700],
   },
   sectionTitle: {
     ...Typography.titleSm,

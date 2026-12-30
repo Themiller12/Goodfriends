@@ -1,4 +1,4 @@
-﻿import React, {useState, useEffect, useMemo} from 'react';
+import React, {useState, useEffect, useMemo, useRef, useDeferredValue} from 'react';
 import {
   View,
   Text,
@@ -7,15 +7,16 @@ import {
   StyleSheet,
   ScrollView,
   Alert,
-  Platform,
   FlatList,
   Image,
+  ActivityIndicator,
+  useWindowDimensions,
 } from 'react-native';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import Modal from '../components/AppModal';
-import Contacts from 'react-native-contacts';
+import ModalCloseButton from '../components/ModalCloseButton';
+import Contacts, {Contact as PhoneContact} from 'react-native-contacts';
 import {launchImageLibrary} from 'react-native-image-picker';
-import DateTimePicker from '@react-native-community/datetimepicker';
 import {useTheme} from '../context/ThemeContext';
 import ScreenHeader from '../components/ScreenHeader';
 import LoadingView from '../components/LoadingView';
@@ -24,6 +25,20 @@ import ContactService from '../services/ContactService';
 import StorageService from '../services/StorageService';
 import NotificationService from '../services/NotificationService';
 import RelationsEditor, {RelationsValue} from '../components/RelationsEditor';
+import {applyCommonChildren} from '../utils/commonChildren';
+import BirthInformationInput from '../components/BirthInformationInput';
+import {createBirthDraft, resolveBirthInformation} from '../utils/birthInformation';
+import {
+  getCachedPhoneIndex,
+  isPhoneIndexFresh,
+  loadPhoneContactIndex,
+  searchPhoneContacts,
+  phoneContactBirthDraft,
+  IndexedPhoneContact,
+} from '../utils/phoneContacts';
+
+// Au-delà, le répertoire est relu à l'ouverture de la modale (la liste en mémoire reste affichée entre-temps)
+const PHONE_INDEX_MAX_AGE_MS = 60_000;
 import {ContactGroup, GroupType, Contact} from '../types';
 
 interface AddContactScreenProps {
@@ -33,13 +48,13 @@ interface AddContactScreenProps {
 const AddContactScreen: React.FC<AddContactScreenProps> = ({navigation}) => {
   const {theme} = useTheme();
   const S = useMemo(() => styles(theme), [theme]);
+  const {height: windowHeight} = useWindowDimensions();
   // Champs de base
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
-  const [dateOfBirth, setDateOfBirth] = useState<Date | undefined>(undefined);
-  const [showDatePicker, setShowDatePicker] = useState(false);
+  const [birthInfo, setBirthInfo] = useState(() => createBirthDraft());
   const [profession, setProfession] = useState('');
   const [notes, setNotes] = useState('');
   const [photoUri, setPhotoUri] = useState<string | undefined>(undefined);
@@ -63,15 +78,34 @@ const AddContactScreen: React.FC<AddContactScreenProps> = ({navigation}) => {
   
   // Import contact
   const [showContactPickerModal, setShowContactPickerModal] = useState(false);
-  const [phoneContacts, setPhoneContacts] = useState<any[]>([]);
+  const [phoneContactIndex, setPhoneContactIndex] = useState<IndexedPhoneContact[]>([]);
   const [contactSearchQuery, setContactSearchQuery] = useState('');
+  const [loadingPhoneContacts, setLoadingPhoneContacts] = useState(false);
+  // Liste déjà affichée (cache) pendant que le répertoire est relu en arrière-plan
+  const [refreshingPhoneContacts, setRefreshingPhoneContacts] = useState(false);
+  const [phoneContactsError, setPhoneContactsError] = useState(false);
+  const importRequestId = useRef(0);
+  const deferredContactQuery = useDeferredValue(contactSearchQuery);
   
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
+    const pendingImport = importRequestId;
     loadGroups();
     loadAllContacts();
+    preloadPhoneContacts();
+    return () => {pendingImport.current++;};
   }, []);
+
+  // Si l'accès au répertoire est déjà accordé, la lecture (longue sur un gros répertoire) démarre avant l'ouverture de la modale
+  const preloadPhoneContacts = async () => {
+    try {
+      const permission = await Contacts.checkPermission();
+      if ((permission === 'authorized' || permission === 'limited') && !getCachedPhoneIndex()) {
+        await loadPhoneContactIndex(() => Contacts.getAllWithoutPhotos());
+      }
+    } catch {}
+  };
 
   const loadGroups = async () => {
     const loadedGroups = await StorageService.getGroups();
@@ -116,12 +150,13 @@ const AddContactScreen: React.FC<AddContactScreenProps> = ({navigation}) => {
 
     setLoading(true);
     try {
+      const birth = resolveBirthInformation(birthInfo);
       const contact = await ContactService.createContact({
         firstName,
         lastName,
         email,
         phone,
-        dateOfBirth,
+        ...birth,
         profession,
         notes,
         photo: photoUri,
@@ -141,18 +176,27 @@ const AddContactScreen: React.FC<AddContactScreenProps> = ({navigation}) => {
           relationships: relations.relationships,
           updatedAt: new Date(),
         });
+        // Enfants en commun avec un conjoint : ajoutés au conjoint une fois le contact créé (sans doublon)
+        if (relations.commonChildren?.length) {
+          await applyCommonChildren(relations.commonChildren, await StorageService.getContacts(), saved => StorageService.updateContact(saved));
+        }
+      }
+
+      // Planifier les notifications d'anniversaire avant l'alerte : l'overlay d'enregistrement
+      // ne doit pas disparaître après le retour (flash de l'écran de saisie pendant la transition).
+      try {
+        const allContacts = await StorageService.getContacts();
+        const newContact = allContacts.find(c => c.id === contact.id);
+        if (newContact) {
+          await NotificationService.scheduleBirthdayNotificationsForContact(newContact);
+        }
+      } catch (notificationError) {
+        console.error('[AddContact] Planification des anniversaires impossible:', notificationError);
       }
 
       Alert.alert('Succès', 'Contact créé avec succès', [
         {text: 'OK', onPress: () => navigation.goBack()},
       ]);
-      
-      // Planifier les notifications d'anniversaire pour le nouveau contact
-      const allContacts = await StorageService.getContacts();
-      const newContact = allContacts.find(c => c.id === contact.id);
-      if (newContact) {
-        await NotificationService.scheduleBirthdayNotificationsForContact(newContact);
-      }
     } catch (error: any) {
       Alert.alert('Erreur', error.message);
     } finally {
@@ -183,17 +227,10 @@ const AddContactScreen: React.FC<AddContactScreenProps> = ({navigation}) => {
     );
   };
 
-  const onDateChange = (event: any, selectedDate?: Date) => {
-    setShowDatePicker(Platform.OS === 'ios');
-    if (selectedDate) {
-      setDateOfBirth(selectedDate);
-    }
-  };
-
   const requestContactsPermission = async () => {
     try {
       const permission = await Contacts.requestPermission();
-      return permission === 'authorized';
+      return permission === 'authorized' || permission === 'limited';
     } catch (err) {
       console.warn(err);
       return false;
@@ -201,50 +238,62 @@ const AddContactScreen: React.FC<AddContactScreenProps> = ({navigation}) => {
   };
 
   const handleImportContact = async () => {
-    const hasPermission = await requestContactsPermission();
-    
-    if (!hasPermission) {
-      Alert.alert('Permission refusée', 'Impossible d\'accéder aux contacts du téléphone');
-      return;
+    const requestId = ++importRequestId.current;
+    const cached = getCachedPhoneIndex();
+    setShowContactPickerModal(true);
+    setPhoneContactsError(false);
+    setContactSearchQuery('');
+    if (cached) {
+      setPhoneContactIndex(cached);
+      setLoadingPhoneContacts(false);
+      setRefreshingPhoneContacts(!isPhoneIndexFresh(PHONE_INDEX_MAX_AGE_MS));
+    } else {
+      setLoadingPhoneContacts(true);
     }
-
     try {
-      const contacts = await Contacts.getAll();
-      setPhoneContacts(contacts);
-      setShowContactPickerModal(true);
+      const hasPermission = await requestContactsPermission();
+      if (requestId !== importRequestId.current) return;
+      if (!hasPermission) {
+        setShowContactPickerModal(false);
+        Alert.alert('Permission refusée', 'Impossible d\'accéder aux contacts du téléphone');
+        return;
+      }
+      if (cached && isPhoneIndexFresh(PHONE_INDEX_MAX_AGE_MS)) return;
+      const index = await loadPhoneContactIndex(() => Contacts.getAllWithoutPhotos());
+      if (requestId === importRequestId.current) setPhoneContactIndex(index);
     } catch (error) {
       console.error('Error loading contacts:', error);
-      Alert.alert('Erreur', 'Impossible de charger les contacts');
+      if (requestId === importRequestId.current && !cached) setPhoneContactsError(true);
+    } finally {
+      if (requestId === importRequestId.current) {
+        setLoadingPhoneContacts(false);
+        setRefreshingPhoneContacts(false);
+      }
     }
   };
 
-  const handleSelectPhoneContact = (contact: any) => {
+  const closePhoneContactPicker = () => {
+    importRequestId.current++;
+    setShowContactPickerModal(false);
+    setLoadingPhoneContacts(false);
+    setRefreshingPhoneContacts(false);
+    setContactSearchQuery('');
+  };
+
+  const handleSelectPhoneContact = (contact: PhoneContact) => {
     setFirstName(contact.givenName || '');
     setLastName(contact.familyName || '');
-    
-    if (contact.emailAddresses && contact.emailAddresses.length > 0) {
-      setEmail(contact.emailAddresses[0].email || '');
-    }
-    
-    if (contact.phoneNumbers && contact.phoneNumbers.length > 0) {
-      setPhone(contact.phoneNumbers[0].number || '');
-    }
-    
-    if (contact.birthday) {
-      const birthDate = new Date(contact.birthday.year, contact.birthday.month - 1, contact.birthday.day);
-      setDateOfBirth(birthDate);
-    }
-    
-    setShowContactPickerModal(false);
-    setContactSearchQuery('');
-    Alert.alert('Succès', 'Contact importé, vous pouvez modifier les informations avant de l\'enregistrer');
+    setEmail(contact.emailAddresses[0]?.email || '');
+    setPhone(contact.phoneNumbers[0]?.number || '');
+    const birth = phoneContactBirthDraft(contact);
+    setBirthInfo(birth);
+    closePhoneContactPicker();
+    Alert.alert('Contact importé', contact.birthday && !birth.dateOfBirth
+      ? "La date de naissance complète n'est pas connue. Complétez-la si nécessaire avant d'enregistrer."
+      : "Vous pouvez modifier les informations avant de l'enregistrer.");
   };
 
-  const filteredPhoneContacts = phoneContacts.filter(contact => {
-    const searchLower = contactSearchQuery.toLowerCase();
-    const fullName = `${contact.givenName || ''} ${contact.familyName || ''}`.toLowerCase();
-    return fullName.includes(searchLower);
-  });
+  const filteredPhoneContacts = useMemo(() => searchPhoneContacts(phoneContactIndex, deferredContactQuery), [phoneContactIndex, deferredContactQuery]);
 
   return (
     <View style={S.root}>
@@ -255,7 +304,7 @@ const AddContactScreen: React.FC<AddContactScreenProps> = ({navigation}) => {
 
         {/* ── Raccourcis import ── */}
         <View style={S.quickActions}>
-          <TouchableOpacity style={S.quickActionBtn} onPress={handleImportContact}>
+          <TouchableOpacity accessibilityLabel="Importer des contacts du téléphone" style={S.quickActionBtn} onPress={handleImportContact}>
             <MaterialIcons name="phone-android" size={22} color={theme.primary} />
             <Text style={[S.quickActionText, {color: theme.primary}]}>Importer des contacts</Text>
           </TouchableOpacity>
@@ -287,34 +336,14 @@ const AddContactScreen: React.FC<AddContactScreenProps> = ({navigation}) => {
           autoCapitalize="words"
         />
 
-        {/* Date de naissance */}
-        <Text style={S.label}>Date de naissance</Text>
-        <TouchableOpacity
-          style={S.dateButton}
-          onPress={() => setShowDatePicker(true)}>
-          <Text style={S.dateButtonText}>
-            {dateOfBirth
-              ? dateOfBirth.toLocaleDateString('fr-FR')
-              : 'Sélectionner une date'}
-          </Text>
-        </TouchableOpacity>
-
-        {showDatePicker && (
-          <DateTimePicker
-            value={dateOfBirth || new Date()}
-            mode="date"
-            display="default"
-            onChange={onDateChange}
-            minimumDate={new Date(1900, 0, 1)}
-            maximumDate={new Date()}
-          />
-        )}
+        <BirthInformationInput value={birthInfo} onChange={setBirthInfo} />
 
         {/* Enfants, Famille, Relations */}
         <RelationsEditor
           value={relations}
           onChange={setRelations}
           allContacts={allContacts}
+          ownerName={firstName}
         />
 
         {/* Profession */}
@@ -416,13 +445,14 @@ const AddContactScreen: React.FC<AddContactScreenProps> = ({navigation}) => {
 
       {/* Modal Nouveau groupe */}
       <Modal
-        animationType="slide"
+        animationType="fade"
         transparent={true}
         statusBarTranslucent={true}
         visible={showGroupModal}
         onRequestClose={() => setShowGroupModal(false)}>
         <View style={S.modalContainer}>
           <View style={S.modalContent}>
+            <ModalCloseButton corner accessibilityLabel="Fermer" onPress={() => setShowGroupModal(false)} />
             <Text style={S.modalTitle}>Nouveau groupe</Text>
 
             <Text style={S.modalLabel}>Nom du groupe *</Text>
@@ -461,53 +491,77 @@ const AddContactScreen: React.FC<AddContactScreenProps> = ({navigation}) => {
         </View>
       </Modal>
 
-      {/* Modal Importer Contact */}
+      {/* Modal Importer Contact : hauteur fixe (indépendante du clavier) pour éviter tout clignotement à la fermeture du clavier */}
       <Modal
         animationType="slide"
         transparent={true}
         statusBarTranslucent={true}
         visible={showContactPickerModal}
-        onRequestClose={() => setShowContactPickerModal(false)}>
-        <View style={S.modalContainer}>
-          <View style={S.modalContent}>
-            <Text style={S.modalTitle}>Sélectionner un contact</Text>
-
-            <TextInput
-              style={S.modalInput}
-              placeholder="Rechercher..."
-              value={contactSearchQuery}
-              onChangeText={setContactSearchQuery}
-            />
-
+        onRequestClose={closePhoneContactPicker}>
+        <View style={[S.phonePickerContainer, {paddingTop: Math.round(windowHeight * 0.08)}]}>
+          <View style={[S.modalContent, S.phonePickerContent, {height: Math.round(windowHeight * 0.8)}]}>
+            <View style={S.phonePickerHeader}>
+              <Text style={[S.modalTitle, {flex: 1, marginBottom: 0, textAlign: 'left', paddingHorizontal: 0}]}>Importer un contact</Text>
+              <ModalCloseButton accessibilityLabel="Fermer la recherche de contacts" onPress={closePhoneContactPicker} />
+            </View>
+            <View style={S.phoneSearch}>
+              <MaterialIcons name="search" size={22} color={theme.primary} />
+              <TextInput
+                accessibilityLabel="Rechercher un contact du téléphone"
+                style={S.phoneSearchInput}
+                placeholder="Nom, téléphone ou email"
+                placeholderTextColor={Neutral[500]}
+                value={contactSearchQuery}
+                onChangeText={setContactSearchQuery}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+              {!!contactSearchQuery && <TouchableOpacity accessibilityLabel="Effacer la recherche" onPress={() => setContactSearchQuery('')}>
+                <MaterialIcons name="close" size={20} color={Neutral[600]} />
+              </TouchableOpacity>}
+            </View>
+            {loadingPhoneContacts ? <LoadingView label="Chargement des contacts du téléphone…" />
+              : phoneContactsError ? <View style={{flex: 1, justifyContent: 'center'}}>
+                <Text style={S.emptyText}>Impossible de charger les contacts.</Text>
+                <TouchableOpacity onPress={handleImportContact}><Text style={[S.emptyText, {color: theme.primary}]}>Réessayer</Text></TouchableOpacity>
+              </View> : <>
+            <View style={S.phoneCountRow}>
+              <Text style={S.phoneResultCount}>{filteredPhoneContacts.length} contact{filteredPhoneContacts.length > 1 ? 's' : ''}</Text>
+              {refreshingPhoneContacts && <ActivityIndicator size="small" color={theme.primary} accessibilityLabel="Actualisation des contacts" />}
+            </View>
             <FlatList
               data={filteredPhoneContacts}
-              keyExtractor={(item) => item.recordID}
+              keyExtractor={item => item.contact.recordID}
               style={S.phoneContactList}
+              keyboardShouldPersistTaps="handled"
+              keyboardDismissMode="on-drag"
+              initialNumToRender={15}
+              maxToRenderPerBatch={15}
+              windowSize={7}
+              getItemLayout={(_data, index) => ({length: 86, offset: 86 * index, index})}
               renderItem={({item}) => (
                 <TouchableOpacity
                   style={S.phoneContactItem}
-                  onPress={() => handleSelectPhoneContact(item)}>
-                  <Text style={S.phoneContactName}>
-                    {item.givenName || ''} {item.familyName || ''}
-                  </Text>
-                  {item.phoneNumbers && item.phoneNumbers.length > 0 && (
-                    <Text style={S.phoneContactPhone}>
-                      {item.phoneNumbers[0].number}
-                    </Text>
-                  )}
+                  accessibilityLabel={`Importer ${item.name}`}
+                  onPress={() => handleSelectPhoneContact(item.contact)}>
+                  <View style={[S.phoneContactAvatar, {backgroundColor: theme.primary + '18'}]}>
+                    <Text style={{color: theme.primary, fontWeight: '700'}}>{item.name.slice(0, 2).toUpperCase()}</Text>
+                  </View>
+                  <View style={{flex: 1}}>
+                    <Text style={S.phoneContactName} numberOfLines={1}>{item.name}</Text>
+                    {!!item.detail && <Text style={S.phoneContactPhone} numberOfLines={1}>{item.detail}</Text>}
+                  </View>
+                  <MaterialIcons name="chevron-right" size={22} color={Neutral[500]} />
                 </TouchableOpacity>
               )}
               ListEmptyComponent={
-                <Text style={S.emptyText}>Aucun contact trouvé</Text>
+                <Text style={S.emptyText}>{contactSearchQuery ? 'Aucun contact ne correspond à la recherche.' : 'Aucun contact dans le répertoire accessible.'}</Text>
               }
             />
-
+            </>}
             <TouchableOpacity
-              style={[S.modalButton, S.modalCancelButton]}
-              onPress={() => {
-                setShowContactPickerModal(false);
-                setContactSearchQuery('');
-              }}>
+              style={[S.modalButton, S.modalCancelButton, {flex: 0}]}
+              onPress={closePhoneContactPicker}>
               <Text style={S.modalCancelButtonText}>Annuler</Text>
             </TouchableOpacity>
           </View>
@@ -516,13 +570,14 @@ const AddContactScreen: React.FC<AddContactScreenProps> = ({navigation}) => {
 
       {/* Modal Sélectionner Groupe */}
       <Modal
-        animationType="slide"
+        animationType="fade"
         transparent={true}
         statusBarTranslucent={true}
         visible={showGroupPickerModal}
         onRequestClose={() => setShowGroupPickerModal(false)}>
         <View style={S.modalContainer}>
           <View style={S.modalContent}>
+            <ModalCloseButton corner accessibilityLabel="Fermer" onPress={() => setShowGroupPickerModal(false)} />
             <Text style={S.modalTitle}>Sélectionner un groupe</Text>
 
             <TouchableOpacity
@@ -567,13 +622,14 @@ const AddContactScreen: React.FC<AddContactScreenProps> = ({navigation}) => {
 
       {/* Modal Sélectionner Type de Groupe */}
       <Modal
-        animationType="slide"
+        animationType="fade"
         transparent={true}
         statusBarTranslucent={true}
         visible={showGroupTypePickerModal}
         onRequestClose={() => setShowGroupTypePickerModal(false)}>
         <View style={S.modalContainer}>
           <View style={S.modalContent}>
+            <ModalCloseButton corner accessibilityLabel="Fermer" onPress={() => setShowGroupTypePickerModal(false)} />
             <Text style={S.modalTitle}>Type de groupe</Text>
 
             {[
@@ -898,8 +954,12 @@ const styles = (theme: any) => StyleSheet.create({
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    backgroundColor: 'rgba(0,0,0,0.45)',
     ...StyleSheet.absoluteFillObject,
+  },
+  phonePickerContainer: {
+    flex: 1,
+    justifyContent: 'flex-start',
+    alignItems: 'center',
   },
   modalContent: {
     backgroundColor: Neutral[0],
@@ -914,6 +974,7 @@ const styles = (theme: any) => StyleSheet.create({
     ...Typography.titleMd,
     color: Neutral[800],
     marginBottom: Spacing.base,
+    paddingHorizontal: 28,
     textAlign: 'center',
   },
   modalLabel: {
@@ -978,11 +1039,22 @@ const styles = (theme: any) => StyleSheet.create({
     color: Neutral[700],
   },
   phoneContactList: {
-    maxHeight: 400,
+    flex: 1,
     marginVertical: Spacing.sm,
   },
+  phonePickerContent: {maxHeight: undefined, padding: Spacing.base},
+  phonePickerHeader: {flexDirection: 'row', alignItems: 'center', marginBottom: Spacing.base, gap: 12},
+  phoneSearch: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, backgroundColor: Neutral[50], borderRadius: Radius.md, borderWidth: 1, borderColor: Neutral[200]},
+  phoneSearchInput: {flex: 1, paddingVertical: 12, color: Neutral[800], ...Typography.body},
+  phoneResultCount: {...Typography.bodySm, color: Neutral[500]},
+  phoneCountRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: Spacing.sm},
+  phoneContactAvatar: {width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center'},
   phoneContactItem: {
-    padding: Spacing.base,
+    height: 80,
+    padding: Spacing.md,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
     backgroundColor: Neutral[50],
     borderRadius: Radius.md,
     marginBottom: 6,
